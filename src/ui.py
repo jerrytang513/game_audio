@@ -1,4 +1,4 @@
-"""Secondary-screen dark desktop UI for Victoria 3 Voice Assistant."""
+"""Secondary-screen dark desktop UI for Multi-Game Strategy Voice Assistant (Vic3 / Stellaris / Civ6)."""
 
 from __future__ import annotations
 
@@ -14,6 +14,12 @@ from PIL import Image
 from .agy_client import AgyClientError, AgyStreamClient, MockAgyClient
 from .audio_feedback import VoiceSpeaker, play_cue
 from .config import resolve_path
+from .game_profiles import (
+    GameProfile,
+    build_game_profiles,
+    load_last_active_game,
+    save_last_active_game,
+)
 from .history_store import HistoryStore
 from .hotkeys import GlobalHotkeyManager, format_hotkey_label
 from .knowledge_router import KnowledgeRouter
@@ -30,9 +36,14 @@ VOICE_PRESETS: list[tuple[str, str, str]] = [
 
 
 class Vic3AssistantApp(ctk.CTk):
-    """Compact secondary-monitor companion window for Victoria 3."""
+    """Compact secondary-monitor companion window supporting Victoria 3, Stellaris, and Civilization VI."""
 
-    def __init__(self, cfg: dict[str, Any], mock_mode: bool = False) -> None:
+    def __init__(
+        self,
+        cfg: dict[str, Any],
+        mock_mode: bool = False,
+        initial_game: str | None = None,
+    ) -> None:
         super().__init__()
         self.cfg = cfg
         self.mock_mode = mock_mode
@@ -46,11 +57,28 @@ class Vic3AssistantApp(ctk.CTk):
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
 
-        self.title("维多利亚 3 · Helium 语音助手" + (" [模拟模式]" if mock_mode else ""))
+        # Multi-game profiles
+        self.profiles: dict[str, GameProfile] = build_game_profiles(cfg)
+        self._label_to_game_id: dict[str, str] = {
+            p.short_label: gid for gid, p in self.profiles.items()
+        }
+        self._history_root = resolve_path(str(hist_cfg.get("save_dir", "history")))
+        default_gid = str(cfg.get("active_game", "vic3"))
+        if initial_game and initial_game in self.profiles:
+            active_gid = initial_game
+        else:
+            active_gid = load_last_active_game(
+                self._history_root,
+                list(self.profiles.keys()),
+                default_gid,
+            )
+        self.current_profile: GameProfile = self.profiles[active_gid]
+
+        self._update_window_title()
         w = int(ui_cfg.get("window_width", 480))
-        h = int(ui_cfg.get("window_height", 780))
+        h = int(ui_cfg.get("window_height", 800))
         self.geometry(f"{w}x{h}")
-        self.minsize(420, 600)
+        self.minsize(420, 620)
         self._always_on_top = bool(ui_cfg.get("always_on_top", False))
         self.attributes("-topmost", self._always_on_top)
 
@@ -68,18 +96,15 @@ class Vic3AssistantApp(ctk.CTk):
         self._ui_queue: queue.Queue[Callable[[], None]] = queue.Queue()
         self._last_qa: tuple[str, str] | None = None
 
-        # Core services
+        # Core services scoped to current game profile
         screenshots_dir = resolve_path(str(shot_cfg.get("save_dir", "screenshots")))
         self.capturer = ScreenCapturer(shot_cfg, screenshots_dir)
 
-        history_dir = resolve_path(str(hist_cfg.get("save_dir", "history")))
-        self.history = HistoryStore(history_dir)
         self._restore_turns = int(hist_cfg.get("restore_turns", 3))
         self._restore_max_chars = int(hist_cfg.get("restore_max_chars", 240))
         self._ui_load_messages = int(hist_cfg.get("ui_load_messages", 50))
-
-        kb_path_str = str(cfg["agy"].get("knowledge_path") or cfg["agy"].get("knowledge_dir") or "knowledge")
-        self.router = KnowledgeRouter(resolve_path(kb_path_str))
+        self.history = HistoryStore(self.current_profile.history_dir)
+        self.router = KnowledgeRouter(self.current_profile.knowledge_dir)
 
         tts_enabled = bool(tts_cfg.get("enabled", ui_cfg.get("tts_enabled", True)))
         self.tts = VoiceSpeaker(
@@ -89,19 +114,35 @@ class Vic3AssistantApp(ctk.CTk):
             on_status=self._on_status_message,
         )
 
+        profile_agy_cfg = dict(cfg["agy"])
+        profile_agy_cfg["system_prompt"] = self.current_profile.system_prompt
+        profile_agy_cfg["knowledge_dir"] = str(self.current_profile.knowledge_dir)
+        profile_agy_cfg["knowledge_path"] = str(self.current_profile.knowledge_dir)
+        if self.current_profile.model:
+            profile_agy_cfg["model"] = self.current_profile.model
+        if self.current_profile.effort:
+            profile_agy_cfg["effort"] = self.current_profile.effort
+
         if mock_mode:
-            self.agy: AgyStreamClient | MockAgyClient = MockAgyClient(router=self.router)
+            self.agy: AgyStreamClient | MockAgyClient = MockAgyClient(
+                router=self.router,
+                system_prompt=self.current_profile.system_prompt,
+            )
         else:
             self.agy = AgyStreamClient(
-                agy_cfg=cfg["agy"],
+                agy_cfg=profile_agy_cfg,
                 screenshots_dir=screenshots_dir,
                 on_log=self._on_agy_log,
                 router=self.router,
             )
 
+        voice_init_cfg = dict(voice_cfg)
+        if self.current_profile.whisper_initial_prompt:
+            voice_init_cfg["whisper_initial_prompt"] = self.current_profile.whisper_initial_prompt
+
         model_dir = resolve_path(str(voice_cfg.get("vosk_model_dir", "models/vosk-model-small-cn-0.22")))
         self.voice = VoiceListener(
-            voice_cfg=voice_cfg,
+            voice_cfg=voice_init_cfg,
             model_dir=model_dir,
             on_start_record=self._on_voice_start,
             on_stop_record=self._on_voice_stop,
@@ -123,12 +164,16 @@ class Vic3AssistantApp(ctk.CTk):
         self._build_layout()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
-        # Restore previous campaign history and inject compact summary into Helium
+        # Restore active game's previous campaign history and inject compact summary into Helium
         self._restore_active_session_ui()
 
         # Start main-thread UI queue pump and defer background listeners until mainloop starts
         self.after(30, self._drain_ui_queue)
         self.after(120, self._start_background_services)
+
+    def _update_window_title(self) -> None:
+        mock_tag = " [模拟模式]" if self.mock_mode else ""
+        self.title(f"策略游戏语音助手 · {self.current_profile.short_label}{mock_tag}")
 
     def _enqueue_ui(self, fn: Callable[[], None]) -> None:
         if not self._closing:
@@ -157,11 +202,27 @@ class Vic3AssistantApp(ctk.CTk):
 
     def _build_layout(self) -> None:
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(3, weight=1)
+        self.grid_rowconfigure(4, weight=1)
 
-        # 0. Campaign / Archive restore bar
+        # 0. Multi-Game Mode Selector (Victoria 3 | Stellaris | Civilization VI)
+        mode_bar = ctk.CTkFrame(self, corner_radius=10)
+        mode_bar.grid(row=0, column=0, padx=12, pady=(10, 4), sticky="ew")
+        mode_bar.grid_columnconfigure(0, weight=1)
+
+        mode_labels = [p.short_label for p in self.profiles.values()]
+        self.mode_selector = ctk.CTkSegmentedButton(
+            mode_bar,
+            values=mode_labels,
+            command=self._on_game_mode_selected,
+            font=ctk.CTkFont(size=13, weight="bold"),
+            height=32,
+        )
+        self.mode_selector.set(self.current_profile.short_label)
+        self.mode_selector.grid(row=0, column=0, padx=8, pady=6, sticky="ew")
+
+        # 1. Campaign / Archive restore bar
         session_bar = ctk.CTkFrame(self, corner_radius=10)
-        session_bar.grid(row=0, column=0, padx=12, pady=(10, 4), sticky="ew")
+        session_bar.grid(row=1, column=0, padx=12, pady=4, sticky="ew")
         session_bar.grid_columnconfigure(1, weight=1)
 
         ctk.CTkLabel(
@@ -204,9 +265,9 @@ class Vic3AssistantApp(ctk.CTk):
         )
         self.save_note_btn.grid(row=0, column=3, padx=(2, 8), pady=6)
 
-        # 1. Top status card
+        # 2. Top status card
         top = ctk.CTkFrame(self, corner_radius=12)
-        top.grid(row=1, column=0, padx=12, pady=4, sticky="ew")
+        top.grid(row=2, column=0, padx=12, pady=4, sticky="ew")
         top.grid_columnconfigure(0, weight=1)
 
         idle_text = (
@@ -229,7 +290,7 @@ class Vic3AssistantApp(ctk.CTk):
 
         self.live_hint = ctk.CTkLabel(
             top,
-            text=f"本地攻略库已加载 {len(self.router.cards)} 张卡片，正在启动离线语音...",
+            text=f"【{self.current_profile.short_label}】已加载 {len(self.router.cards)} 张本地攻略卡，正在启动离线语音...",
             font=ctk.CTkFont(size=12),
             text_color="#94a3b8",
             anchor="w",
@@ -238,9 +299,9 @@ class Vic3AssistantApp(ctk.CTk):
         )
         self.live_hint.grid(row=2, column=0, padx=12, pady=(0, 8), sticky="ew")
 
-        # 2. Pending screenshot preview strip (hidden until a screenshot is taken)
+        # 3. Pending screenshot preview strip (hidden until a screenshot is taken)
         self.shot_frame = ctk.CTkFrame(self, corner_radius=10, fg_color="#1e293b")
-        self.shot_frame.grid(row=2, column=0, padx=12, pady=4, sticky="ew")
+        self.shot_frame.grid(row=3, column=0, padx=12, pady=4, sticky="ew")
         self.shot_frame.grid_columnconfigure(1, weight=1)
 
         self.shot_thumb_label = ctk.CTkLabel(self.shot_frame, text="", width=128, height=72)
@@ -267,19 +328,19 @@ class Vic3AssistantApp(ctk.CTk):
         self.clear_shot_btn.grid(row=0, column=2, padx=8, pady=8)
         self.shot_frame.grid_remove()
 
-        # 3. Conversation panel
+        # 4. Conversation panel
         self.chat_box = ctk.CTkTextbox(
             self,
             corner_radius=12,
             font=ctk.CTkFont(size=self._font_size),
             wrap="word",
         )
-        self.chat_box.grid(row=3, column=0, padx=12, pady=6, sticky="nsew")
+        self.chat_box.grid(row=4, column=0, padx=12, pady=6, sticky="nsew")
         self.chat_box.configure(state="disabled")
 
-        # 4. Action buttons + voice selector + text input
+        # 5. Action buttons + voice selector + text input
         controls = ctk.CTkFrame(self, corner_radius=12)
-        controls.grid(row=4, column=0, padx=12, pady=(4, 12), sticky="ew")
+        controls.grid(row=5, column=0, padx=12, pady=(4, 12), sticky="ew")
         controls.grid_columnconfigure((0, 1, 2), weight=1)
 
         self.record_btn = ctk.CTkButton(
@@ -316,7 +377,6 @@ class Vic3AssistantApp(ctk.CTk):
         )
         self.tts_btn.grid(row=1, column=0, padx=(8, 4), pady=4, sticky="ew")
 
-        # TTS voice dropdown
         initial_label = self._match_voice_preset_label()
         self.voice_preset_var = ctk.StringVar(value=initial_label)
         self.voice_menu = ctk.CTkOptionMenu(
@@ -370,6 +430,57 @@ class Vic3AssistantApp(ctk.CTk):
                 return label
         return VOICE_PRESETS[0][0]
 
+    # ---- Multi-Game Mode Switching ----
+
+    def _on_game_mode_selected(self, selected_label: str) -> None:
+        target_gid = self._label_to_game_id.get(selected_label)
+        if not target_gid or target_gid == self.current_profile.game_id:
+            return
+        if self._busy:
+            self.mode_selector.set(self.current_profile.short_label)
+            self.live_hint.configure(text="当前正在等待回复，请稍候再切换游戏模式。")
+            return
+        self.switch_game_mode(target_gid)
+
+    def switch_game_mode(self, game_id: str) -> None:
+        """Switch active game mode, AI system prompt, local knowledge base, and campaign archive."""
+        if game_id not in self.profiles:
+            return
+        self.tts.interrupt()
+        self.clear_screenshot()
+
+        self.current_profile = self.profiles[game_id]
+        save_last_active_game(self._history_root, game_id)
+        self._update_window_title()
+
+        self.router = KnowledgeRouter(self.current_profile.knowledge_dir)
+        self.history = HistoryStore(self.current_profile.history_dir)
+
+        sessions = self.history.list_sessions()
+        active_session = self.history.get_active_session()
+        self.session_menu.configure(values=sessions)
+        self.session_var.set(active_session)
+
+        restore_ctx = self.history.build_restore_context(
+            max_turns=self._restore_turns,
+            max_chars=self._restore_max_chars,
+        )
+        self.agy.switch_profile(
+            system_prompt=self.current_profile.system_prompt,
+            router=self.router,
+            knowledge_dir=self.current_profile.knowledge_dir,
+            history_context=restore_ctx,
+            model=self.current_profile.model,
+            effort=self.current_profile.effort,
+        )
+        if self.current_profile.whisper_initial_prompt:
+            self.voice.set_whisper_prompt(self.current_profile.whisper_initial_prompt)
+
+        self._restore_active_session_ui(inject_history=False)
+        self.live_hint.configure(
+            text=f"已切换至【{self.current_profile.display_name}】· 加载 {len(self.router.cards)} 张本地攻略卡"
+        )
+
     # ---- Session Archive & Restore ----
 
     def _clear_chat_box(self) -> None:
@@ -377,14 +488,16 @@ class Vic3AssistantApp(ctk.CTk):
         self.chat_box.delete("1.0", "end")
         self.chat_box.configure(state="disabled")
 
-    def _restore_active_session_ui(self) -> None:
+    def _restore_active_session_ui(self, inject_history: bool = True) -> None:
         self._clear_chat_box()
         active = self.history.get_active_session()
         messages = self.history.load_messages(limit=self._ui_load_messages)
         self._last_qa = self.history.get_last_turn()
 
         if messages:
-            self._append_system(f"已自动复原存档局「{active}」的最近 {len(messages)} 条对话记录。")
+            self._append_system(
+                f"【{self.current_profile.display_name}】已自动复原存档局「{active}」的最近 {len(messages)} 条对话记录（本地攻略 {len(self.router.cards)} 张）。"
+            )
             for msg in messages:
                 ts = str(msg.get("timestamp", ""))[-8:] or "--:--:--"
                 role = msg.get("role")
@@ -394,23 +507,24 @@ class Vic3AssistantApp(ctk.CTk):
                     shot_tag = f" [附截图: {Path(shot).name}]" if shot else ""
                     self._insert_chat(f"[{ts} 你]{shot_tag}\n{text}\n\n")
                 elif role == "assistant":
-                    self._insert_chat(f"[Helium]\n{text}\n\n")
+                    self._insert_chat(f"[Helium · {self.current_profile.short_label}]\n{text}\n\n")
         else:
             if self.voice.wake_by_voice:
                 guide_line = "• 说「开始」说话，说「结束」发给 Helium；说「截图」拍主屏"
             else:
                 guide_line = f"• 按键盘左上角 Esc 下方 {self._rec_hk_label} 开始说话，再按一次（或说「结束」）发送"
             self._append_system(
-                f"当前存档局「{active}」已就绪（已加载 {len(self.router.cards)} 张本地攻略卡）。\n"
+                f"【{self.current_profile.display_name}】存档局「{active}」已就绪（本地攻略库 {len(self.router.cards)} 张）。\n"
                 f"{guide_line}\n"
                 f"• 录音中说「截图」或随时按 {self._shot_hk_label} 截取主屏；{self._listen_hk_label} 暂停/恢复麦克风"
             )
 
-        restore_ctx = self.history.build_restore_context(
-            max_turns=self._restore_turns,
-            max_chars=self._restore_max_chars,
-        )
-        self.agy.set_initial_history_context(restore_ctx)
+        if inject_history:
+            restore_ctx = self.history.build_restore_context(
+                max_turns=self._restore_turns,
+                max_chars=self._restore_max_chars,
+            )
+            self.agy.set_initial_history_context(restore_ctx)
 
     def _on_session_selected(self, session_name: str) -> None:
         if self._busy:
@@ -425,7 +539,7 @@ class Vic3AssistantApp(ctk.CTk):
         if self._busy:
             return
         dialog = ctk.CTkInputDialog(
-            text="输入新游戏局名称（例如：瑞典1836、普鲁士统一）：",
+            text=f"输入【{self.current_profile.short_label}】新存档局名称（{self.current_profile.example_session_hint}）：",
             title="新建存档局",
         )
         name = dialog.get_input()
@@ -448,8 +562,12 @@ class Vic3AssistantApp(ctk.CTk):
         content = f"问：{q.strip()}\n答：{a.strip()}"
         try:
             saved_path = self.router.save_note(title=title, keywords=keywords, content=content)
-            self._append_system(f"已缓存到本地攻略库：{saved_path.name}（下次提问将优先本地命中，节省 Token）")
-            self.live_hint.configure(text=f"本地攻略库已更新（共 {len(self.router.cards)} 张卡）")
+            self._append_system(
+                f"已缓存到【{self.current_profile.short_label}】本地攻略库：{saved_path.name}（下次提问优先本地命中，节省 Token）"
+            )
+            self.live_hint.configure(
+                text=f"【{self.current_profile.short_label}】攻略库已更新（共 {len(self.router.cards)} 张卡）"
+            )
         except Exception as exc:
             self._append_system(f"保存攻略失败：{exc}")
 
@@ -659,8 +777,10 @@ class Vic3AssistantApp(ctk.CTk):
 
         ts = datetime.now().strftime("%H:%M:%S")
         shot_tag = f" [附截图: {shot_to_send.name}]" if shot_to_send else ""
-        self._insert_chat(f"[{ts} 你]{shot_tag}\n{question}\n\n[Helium]\n")
-        self._set_status_badge("🟡 Helium 思考中...", "#facc15")
+        self._insert_chat(
+            f"[{ts} 你]{shot_tag}\n{question}\n\n[Helium · {self.current_profile.short_label}]\n"
+        )
+        self._set_status_badge(f"🟡 Helium ({self.current_profile.short_label}) 思考中...", "#facc15")
         self.live_hint.configure(text="正在请求 Antigravity Helium...")
 
         def _worker() -> None:
@@ -701,7 +821,6 @@ class Vic3AssistantApp(ctk.CTk):
         self._busy = False
         self._last_qa = (question, reply)
 
-        # Persist to local campaign history for seamless next-launch restore
         try:
             self.history.append_turn(
                 question=question,

@@ -1,45 +1,37 @@
-# 《维多利亚 3》实时语音助手 (Antigravity Helium)
+# 策略游戏实时语音助手 (Victoria 3 / Stellaris / Civilization VI · Antigravity Helium)
 
-专为双屏玩《维多利亚 3》(Victoria 3 · 1.9+) 设计的 Windows 轻量副屏语音助手：
+专为双屏玩大型策略游戏设计的 Windows 轻量副屏语音助手，支持 **3 大游戏模式一键切换**，每个模式拥有**专属 AI 提示词、独立本地攻略库（含核心机制与经典玩法套路）以及独立多存档局对话记录**：
 
-- **直连当前 Antigravity 账户的 Gemini Helium 模型（极省 Token）**：
-  - 默认锁定 `agy --model gemini-helium --effort low --input-format stream-json --output-format stream-json --mode auto`，走当前账户配额，免 API Key。
-  - 命中「深度规划 / 长期规划 / 详细分析 / 大战复盘」时自动走独立一次性 `medium` 深度思考，不污染主会话。
-  - 原始事件自动记入 `logs/agy_raw.log`（512KB 自动滚动），便于排查。
-- **本地 `knowledge/` 攻略文件夹（含瑞典/热门国家开局 + 一键缓存省 Token）**：
-  - 预置 11 张 1.9+ 高密度中文 Markdown 攻略卡（9 大核心系统 + **瑞典开局** + **比利时/普鲁士/日本/大清/美国** 开局），存放在 [knowledge/](knowledge/)。
-  - 你可以把任意 `.md` 攻略直接扔进 `knowledge/`，也可以在窗口点 **「⭐ 存攻略」** 把 AI 查过的回答缓存到 `knowledge/saved/`，下次问到同主题直接本地命中、零搜索省 Token！
-  - 同会话内卡片自动去重 + 0 命中不注入 + 6 轮/2 图后台异步重置与零延迟预热。
-- **持久化对话存档与跨重启自动复原 (`history/`)**：
-  - 每次问答自动保存，支持多游戏存档局切换（如 `瑞典1836`、`普鲁士统一`）。
-  - 下次打开游戏启动助手时，自动恢复聊天窗口记录，并把最近 3 轮浓缩摘要（≤240 字）带入 Helium 首轮上下文，AI 立刻记得你上次玩到哪了。
-- **柔和提示音 + 多引擎自然中文语音播报 (TTS)**：
-  - 彻底告别刺耳蜂鸣：采用柔和正弦波淡入淡出和弦提示音（`voice.cue_volume` 默认 `0.18`）。
-  - 内置免费微软神经语音 **`edge-tts`**（晓晓 / 云希 / 云健 / 晓伊，无需 API Key、零 ffmpeg），断网自动无缝降级到 Windows 离线 SAPI5；播报时自动防回声静音，开口或按快捷键立即打断。
-- **主屏 JPEG 1440px Q80 截图 + Esc 下方 `` ` / · `` 快捷键触发（零误触、待机 0% CPU）**：
-  - **按一下键盘左上角 Esc 下方的 `` ` / · `` 键**（中英文输入法通用，底层识别 Windows `VK_OEM_3`）→ 柔和提示音响起开始说话；**再按一次 `` ` / · `` 键**（或说「结束」）立即发送给 Helium。
-  - 录音途中说 **「截图」** 或随时按 **`Ctrl+F10`** 截取主屏；**`Ctrl+F8`** 暂停/恢复麦克风（已取消平时待机监听「开始」，彻底防误触；如需恢复语音唤醒可在 `config.json` 改 `voice.wake_by_voice: true`）。
+| 模式 | 覆盖版本基线 | 本地攻略库目录 | 预置攻略卡数量（含经典流派） |
+| :--- | :--- | :--- | :--- |
+| **1. 维多利亚 3 (Victoria 3)** | 1.9+（4大透镜、世界市场贸易中心、庄园/金融区民营化、权力集团） | [knowledge/vic3/](knowledge/vic3/) | **12 张**（9 大系统 + 瑞典开局 + 热门国家开局 + 4 大经典流派） |
+| **2. 群星 (Stellaris)** | 3.14 / 4.0 Phoenix（贸易资源/后勤、行星专业化槽、100倍人口分组） | [knowledge/stellaris/](knowledge/stellaris/) | **11 张**（9 大系统 + 种田科研/虚拟/巨企流 + 战狂/附庸/玩家天灾流） |
+| **3. 文明 6 (Civilization VI)** | 风云变幻 Gathering Storm（透镜、水渠水坝三角、总督、忠诚度、尤里卡） | [knowledge/civ6/](knowledge/civ6/) | **11 张**（9 大系统 + 飞天/文化经典流 + 征服/雄伟壮丽爆铺流） |
 
 ---
 
-## Token 消耗与续航估算（每小时 25 轮，含 30% 截图）
+## 核心特性
 
-- **优化后消耗**：每小时约 **~172K input（>70% 命中 Prefix Cache）+ ~5.2K output+thinking**，比长会话全量塞 Prompt 节省 **75%~80% 配额**。
-- **各档位大致续航**：
-  - **Free / Google AI Plus**（每周刷新）：约 **6~12 小时/周**
-  - **付费 Google AI Pro**（每 5 小时刷新 + 周限）：单次 5 小时连玩基本无压力，约 **30~60+ 小时/周**
-  - **Google AI Ultra**：基本无限畅玩
+- **直连当前 Antigravity 账户的 Gemini Helium 模型（极省配额）**：
+  - 默认锁定 `agy --model gemini-helium --effort low --input-format stream-json --output-format stream-json --mode auto`，走当前账户订阅配额，无需 API Key。
+  - 命中「深度规划 / 长期规划 / 详细分析 / 大战复盘」时自动走独立一次性 `medium` 深度思考，不污染主会话。
+- **零浪费 Local Micro-RAG + 6 轮/2 图防膨胀自动预热**：
+  - 全部 34 份本地攻略均严格压缩至 ≤310 字，按 2 分短语 / 1 分关键词精准检索、每轮最多注入 2 张卡 + 同会话去重 + 0 命中不注入。
+  - 点击窗口 **「⭐ 存攻略」** 可将 AI 刚查到的新回答一键写入当前游戏的 `knowledge/<game>/saved/` 并热生效，下次问同类问题直接本地命中、省搜索省 Token。
+  - 每 6 轮或 2 张截图后后台异步重置并预热新 `agy` 进程，比长会话省 **75%~80% 配额**（Free 约 6~12h/周，付费 Pro 5h 随玩随刷 / 30~60+h/周，Ultra 无限）。
+- **分游戏多存档局持久化复原 (`history/<game>/`)**：
+  - 自动记住上次游玩的游戏模式和存档局（如 `瑞典1836`、`联合国地球2200`、`德国神标飞天`），下次开游戏自动还原聊天记录并注入最近 3 轮浓缩摘要。
+- **Esc 下方 `` ` / · `` 键一键开关录音 + 柔和提示音 + 自然中文语音播报**：
+  - 默认取消待机语音唤醒（0% 待机 CPU、零误触），按一下 **Esc 下方的 `` ` / · `` 键**（底层识别 Windows `VK_OEM_3=192`，中英文输入法通吃）柔和提示音响起开始说话，再按一次（或说「结束」）发送；录音中说「截图」或随时按 `Ctrl+F10` 截取主屏（JPEG 1440px Q80）。
+  - 内置免费微软神经语音 `edge-tts`（晓晓/云希/云健/晓伊，零 ffmpeg）+ Windows 离线 SAPI5 自动降级，播报时自动防回声静音，开口/按键立即打断。
 
 ---
 
 ## 快速开始 (Windows)
 
-1. 确保已安装 Python 3.10+ 和 Antigravity CLI（并在终端运行过一次 `agy` 完成登录）。
-2. 拉取或更新仓库并启动：
-   ```powershell
-   git clone https://github.com/jerrytang513/game_audio.git
-   cd game_audio
-   .\run_windows.bat
-   ```
-   如果之前已经 clone 过，在目录里执行 `git pull` 再双击 `run_windows.bat` 即可自动更新依赖。
-3. 把小窗口拖到副屏即可开始游玩；加 `--mock` 可离线模拟测试界面、提示音、TTS 与历史复原。
+```powershell
+git clone https://github.com/jerrytang513/game_audio.git
+cd game_audio
+.\run_windows.bat
+```
+（已拉取过的直接 `git pull` 再执行 `.\run_windows.bat` 即可；支持 Python 3.9+，加 `--mock` 可离线测试，加 `--game stellaris` 或 `--game civ6` 可指定初始模式。）

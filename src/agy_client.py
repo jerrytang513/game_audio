@@ -438,6 +438,34 @@ class AgyStreamClient:
             if self._turn_count > 0:
                 self.close()
 
+    def switch_profile(
+        self,
+        *,
+        system_prompt: str,
+        router: KnowledgeRouter | None,
+        knowledge_dir: Path | None = None,
+        history_context: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+    ) -> None:
+        """Hot-switch AI persona, system prompt, knowledge directory, and restart session cleanly."""
+        cleaned_hist = (
+            history_context.strip()
+            if isinstance(history_context, str) and history_context.strip()
+            else None
+        )
+        with self._lock:
+            self.cfg = dict(self.cfg)
+            self.cfg["system_prompt"] = system_prompt
+            if model:
+                self.cfg["model"] = model
+            if effort:
+                self.cfg["effort"] = effort
+            self._router = router
+            self.knowledge_dir = knowledge_dir.resolve() if knowledge_dir is not None else None
+            self._last_turn_summary = cleaned_hist
+            self.close()
+
     def _append_raw_log(self, stream: str, line: str) -> None:
         if not line:
             return
@@ -992,6 +1020,8 @@ class MockAgyClient:
         self.conversation_id: str | None = "mock-session"
         self._initial_history: str | None = None
         self._router: KnowledgeRouter | None = _kwargs.get("router")
+        self._system_prompt: str = str(_kwargs.get("system_prompt", ""))
+        self.knowledge_dir: Path | None = None
 
     @property
     def router(self) -> KnowledgeRouter | None:
@@ -1004,6 +1034,21 @@ class MockAgyClient:
             else None
         )
 
+    def switch_profile(
+        self,
+        *,
+        system_prompt: str,
+        router: KnowledgeRouter | None,
+        knowledge_dir: Path | None = None,
+        history_context: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+    ) -> None:
+        self._system_prompt = system_prompt
+        self._router = router
+        self.knowledge_dir = knowledge_dir.resolve() if knowledge_dir is not None else None
+        self.set_initial_history_context(history_context)
+
     def start(self) -> None:
         pass
 
@@ -1014,7 +1059,12 @@ class MockAgyClient:
         on_delta: Callable[[str], None] | None = None,
     ) -> str:
         shot_note = f"（已收到截图 {screenshot_path.name}）" if screenshot_path else ""
-        reply = f"[模拟 Helium]{shot_note} 收到「{question}」：按 F3 建筑面板优先补工具厂和铁矿，赤字太大按 Ctrl+B 暂缓扩建。"
+        kb_note = ""
+        if self._router is not None:
+            hits = self._router.select(question)
+            if hits:
+                kb_note = f" [命中本地卡: {', '.join(str(c.get('title', c.get('id'))) for c in hits)}]"
+        reply = f"[模拟 Helium]{shot_note}{kb_note} 收到「{question}」：请按当前模式面板检查核心产出并推进关键科技。"
         for chunk in [reply[i : i + 8] for i in range(0, len(reply), 8)]:
             if on_delta:
                 on_delta(chunk)

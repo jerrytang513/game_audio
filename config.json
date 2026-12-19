@@ -1,4 +1,34 @@
 {
+  "active_game": "vic3",
+  "games": {
+    "vic3": {
+      "display_name": "维多利亚 3 (Victoria 3)",
+      "short_label": "维多利亚 3",
+      "knowledge_dir": "knowledge/vic3",
+      "history_subdir": "vic3",
+      "example_session_hint": "例如：瑞典1836、普鲁士统一",
+      "whisper_initial_prompt": "维多利亚3 游戏术语：建筑部门、生活水平、利益集团、法律、赤字、关税、市场、省份、贸易中心、权力集团、民营化、金融区、庄园、瑞典、普鲁士。",
+      "system_prompt": "你是《维多利亚3》(1.9+)实时语音助手。规则：\n1. 仅用1~3句口语化中文（≤80字）直接给操作路径（精确到面板/快捷键）和核心原因，严禁寒暄、分点列表、Markdown标题和反问。\n2. 无截图时严禁调用任何工具；有截图时仅用文件读取工具查看指定路径1次，禁止扫描目录或运行命令。\n3. 版本基线：1.9+为底部4大透镜（Alt+1生产/2政治/3外交/4军事），无贸易透镜，贸易靠贸易中心自动接入世界市场；左侧F1政/F2财/F3建/F4市/F5军/F6外/F7科/F9人，B建造/Ctrl+B停建。"
+    },
+    "stellaris": {
+      "display_name": "群星 (Stellaris)",
+      "short_label": "群星",
+      "knowledge_dir": "knowledge/stellaris",
+      "history_subdir": "stellaris",
+      "example_session_hint": "例如：联合国地球2200、虚拟飞升精铺",
+      "whisper_initial_prompt": "群星 Stellaris 游戏术语：能量币、矿物、消费品、合金、凝聚力、影响力、帝国规模、宜居度、区划专业化、恒星基地、科研船、工程船、超空间航道、咽喉要道、战列舰、巡洋舰、护卫舰、电弧、裂解炮、舰载机、星海共同体、附庸、探索部、财政部、堡垒、飞升、虚拟飞升、纳米、灵能、基因重塑、铁心灭绝者、吞噬蜂群、大汗、灰蛊、堕落帝国、肃正协议、索林原虫、高维恶魔、赛塔娜、戴森云、电弧熔炉、巨型船坞、破碎之环、宇宙创生、突触凝练机。",
+      "system_prompt": "你是《群星》(3.14/4.0 Phoenix)语音助手。规则：\n1. 1~3句口语中文(≤80字)直给操作路径(面板/快捷键)和原因，禁寒暄/列表/Markdown/反问。\n2. 无截图禁调工具；有截图仅读指定路径1次，禁扫目录或跑命令。\n3. 4.0基线：无贸易航线改贸易资源+后勤费，行星主/副区划+专业化槽，人口100倍分组；侧栏F1~F10齿轮自排，E/M切星系，O大纲，Space暂停。"
+    },
+    "civ6": {
+      "display_name": "文明 6 (Civilization VI)",
+      "short_label": "文明 6",
+      "knowledge_dir": "knowledge/civ6",
+      "history_subdir": "civ6",
+      "example_session_hint": "例如：德国神标飞天、俄罗斯极光文化",
+      "whisper_initial_prompt": "文明6 风云变幻 游戏术语：坐城、移民、蛮族、尤里卡、鼓舞、相邻加成、拍下锁区、水渠、水坝、工业区、总督、马格努斯、老马、平伽拉、阿玛尼、政体、政策卡、封建主义、城邦、宗主国、使者、黄金时代、雄伟壮丽、自由探索、忠诚度、宜居度、破城槌、攻城塔、劫掠、宇航中心、系外行星、国家公园、摇滚乐队、汉萨、极光之舞、职业道德、巴比伦、秦始皇、匈牙利、神标。",
+      "system_prompt": "你是《文明6》风云变幻语音助手。规则：\n1. 1~3句口语中文(≤80字)直给操作路径(面板/快捷键)和原因，禁寒暄/列表/Markdown/反问。\n2. 无截图禁调工具；有截图仅读指定路径1次，禁扫目录或跑命令。\n3. 风云变幻基线：T科/C政/F7政体/F10总督/Y产出/Shift+Enter强过；透镜1宗/3魅/4移/8忠/9帝/0电；水渠水坝各给工业区+2，平伽拉按人口加科文。"
+    }
+  },
   "agy": {
     "executable": "agy",
     "model": "gemini-helium",
@@ -11,8 +41,8 @@
     "max_turns_per_session": 6,
     "max_screenshots_per_session": 2,
     "prewarm_after_reset": true,
-    "knowledge_path": "knowledge",
-    "knowledge_dir": "knowledge",
+    "knowledge_path": "knowledge/vic3",
+    "knowledge_dir": "knowledge/vic3",
     "raw_log_path": "logs/agy_raw.log",
     "system_prompt": "你是《维多利亚3》(1.9+)实时语音助手。规则：\n1. 仅用1~3句口语化中文（≤80字）直接给操作路径（精确到面板/快捷键）和核心原因，严禁寒暄、分点列表、Markdown标题和反问。\n2. 无截图时严禁调用任何工具；有截图时仅用文件读取工具查看指定路径1次，禁止扫描目录或运行命令。\n3. 版本基线：1.9+为底部4大透镜（Alt+1生产/2政治/3外交/4军事），无贸易透镜，贸易靠贸易中心自动接入世界市场；左侧F1政/F2财/F3建/F4市/F5军/F6外/F7科/F9人，B建造/Ctrl+B停建。"
   },
@@ -64,7 +94,7 @@
   },
   "ui": {
     "window_width": 480,
-    "window_height": 780,
+    "window_height": 800,
     "always_on_top": false,
     "tts_enabled": true,
     "font_size": 14

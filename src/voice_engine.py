@@ -267,6 +267,18 @@ class VoiceListener:
         self._pcm_buffer: bytearray = bytearray()
         self._lock = threading.Lock()
         self._whisper_model: Any = None
+        self._whisper_prompt: str = str(
+            voice_cfg.get(
+                "whisper_initial_prompt",
+                "维多利亚3 游戏术语：建筑部门、生活水平、利益集团、法律、赤字、关税、市场、省份、贸易中心、瑞典、普鲁士。",
+            )
+        )
+
+    def set_whisper_prompt(self, prompt: str) -> None:
+        """Update Whisper terminology prompt when switching game mode."""
+        if prompt and prompt.strip():
+            with self._lock:
+                self._whisper_prompt = prompt.strip()
 
     @property
     def paused(self) -> bool:
@@ -377,10 +389,12 @@ class VoiceListener:
             self._whisper_model = WhisperModel(size, device="auto", compute_type="int8")
 
         audio = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        with self._lock:
+            prompt = self._whisper_prompt
         segments, _info = self._whisper_model.transcribe(
             audio,
             language="zh",
-            initial_prompt="维多利亚3 游戏术语：建筑部门、生活水平、利益集团、法律、赤字、关税、市场、省份、贸易中心、瑞典、普鲁士。",
+            initial_prompt=prompt,
         )
         text = "".join(seg.text for seg in segments).strip()
         for kw in sorted(self.sm.stop_keywords, key=len, reverse=True):

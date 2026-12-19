@@ -56,6 +56,11 @@ from src.audio_feedback import (
     synthesize_cue,
 )
 from src.config import APP_ROOT, DEFAULT_CONFIG, load_config, resolve_path
+from src.game_profiles import (
+    build_game_profiles,
+    load_last_active_game,
+    save_last_active_game,
+)
 from src.history_store import HistoryStore
 from src.hotkeys import (
     GlobalHotkeyManager,
@@ -242,8 +247,8 @@ class TestAgyStreamClientIntegration(unittest.TestCase):
             "max_turns_per_session": 6,
             "max_screenshots_per_session": 2,
             "prewarm_after_reset": False,
-            "knowledge_path": str(resolve_path("knowledge")),
-            "knowledge_dir": str(resolve_path("knowledge")),
+            "knowledge_path": str(resolve_path("knowledge/vic3")),
+            "knowledge_dir": str(resolve_path("knowledge/vic3")),
             "raw_log_path": str(tmp_dir / "logs" / "agy_raw.log"),
             "system_prompt": "简短回答。",
         }
@@ -275,8 +280,8 @@ class TestAgyStreamClientIntegration(unittest.TestCase):
                 cmd = client._build_command()
                 deep_cmd = client._build_deep_command("test")
             self.assertIn(str((tmp_dir / "shots").resolve()), cmd)
-            self.assertIn(str(resolve_path("knowledge").resolve()), cmd)
-            self.assertIn(str(resolve_path("knowledge").resolve()), deep_cmd)
+            self.assertIn(str(resolve_path("knowledge/vic3").resolve()), cmd)
+            self.assertIn(str(resolve_path("knowledge/vic3").resolve()), deep_cmd)
 
             deltas: list[str] = []
             with patch.object(client, "_build_command", return_value=[sys.executable, "-u", "-c", fake_script]):
@@ -488,7 +493,7 @@ class TestAgyStreamClientIntegration(unittest.TestCase):
             self.assertEqual(resolved, str(cmd_path))
 
     def test_mock_agy_client_contract(self) -> None:
-        router = KnowledgeRouter(resolve_path("knowledge"))
+        router = KnowledgeRouter(resolve_path("knowledge/vic3"))
         mock_client = MockAgyClient(router=router)
         self.assertIs(mock_client.router, router)
         mock_client.set_initial_history_context("存档[瑞典1836]｜问:a/答:b")
@@ -497,6 +502,15 @@ class TestAgyStreamClientIntegration(unittest.TestCase):
             reply = mock_client.ask("怎么造铁矿", on_delta=deltas.append)
         self.assertEqual("".join(deltas), reply)
         self.assertIn("怎么造铁矿", reply)
+
+        stellaris_router = KnowledgeRouter(resolve_path("knowledge/stellaris"))
+        mock_client.switch_profile(
+            system_prompt="群星测试提示词",
+            router=stellaris_router,
+            knowledge_dir=resolve_path("knowledge/stellaris"),
+            history_context="存档[地球2200]",
+        )
+        self.assertIs(mock_client.router, stellaris_router)
         mock_client.reset()
         mock_client.close()
 
@@ -748,29 +762,43 @@ class TestAudioFeedbackAndTTS(unittest.TestCase):
 
 
 class TestKnowledgeFolderAndRouter(unittest.TestCase):
-    """Tests for built-in 11 Markdown cards, user notes, save_note(), and dedup."""
+    """Tests for all 3 game Markdown packs (Vic3/Stellaris/Civ6), user notes, save_note(), and dedup."""
 
     def setUp(self) -> None:
-        self.router = KnowledgeRouter(resolve_path("knowledge"))
+        self.router = KnowledgeRouter(resolve_path("knowledge/vic3"))
 
-    def test_builtin_eleven_cards_length_and_readme_ignored(self) -> None:
-        self.assertEqual(len(self.router.cards), 11)
-        ids = {c["id"] for c in self.router.cards}
-        self.assertIn("country_sweden", ids)
-        self.assertIn("country_popular_starts", ids)
-        # README.md inside knowledge/saved/ must never be loaded as a card
-        for card in self.router.cards:
-            self.assertNotIn("readme", str(card.get("source_path", "")).lower())
+    def test_builtin_three_game_packs_length_and_readme_ignored(self) -> None:
+        expected_packs = {
+            "vic3": (12, {"country_sweden", "country_popular_starts", "classic_playstyles_vic3"}),
+            "stellaris": (11, {"ui_basics", "classic_builds_tall_tech", "classic_builds_wide_war"}),
+            "civ6": (11, {"civ6_ui_basics", "civ6_playstyles_sim", "civ6_playstyles_war"}),
+        }
+        for game_id, (expected_count, required_ids) in expected_packs.items():
+            router = KnowledgeRouter(resolve_path(f"knowledge/{game_id}"))
+            self.assertEqual(len(router.cards), expected_count, f"Unexpected card count for {game_id}")
+            ids = {c["id"] for c in router.cards}
+            for req in required_ids:
+                self.assertIn(req, ids, f"Missing required card {req} in {game_id}")
+
+            for card in router.cards:
+                self.assertNotIn("readme", str(card.get("source_path", "")).lower())
+                self.assertLessEqual(
+                    len(card["content"]),
+                    310,
+                    f"Card {game_id}/{card['id']} exceeds 310 chars ({len(card['content'])})",
+                )
+            sorted_lens = sorted((len(c["content"]) for c in router.cards), reverse=True)
             self.assertLessEqual(
-                len(card["content"]),
-                310,
-                f"Card {card['id']} exceeds 310 chars ({len(card['content'])})",
+                sorted_lens[0] + sorted_lens[1],
+                router.max_total_chars,
+                f"Top-2 cards exceed budget in {game_id}",
             )
-        # Any two built-in cards must fit inside max_total_chars (660)
-        sorted_lens = sorted((len(c["content"]) for c in self.router.cards), reverse=True)
-        self.assertLessEqual(sorted_lens[0] + sorted_lens[1], self.router.max_total_chars)
+            # Generic filler questions MUST return empty list in all 3 games
+            for generic_q in ("为什么会这样怎么办啊", "你好呀", "请问一下可以吗", "谢谢帮我看看"):
+                self.assertEqual(router.select(generic_q), [], f"False trigger on {generic_q!r} in {game_id}")
 
-    def test_sweden_opening_precision_and_no_generic_false_triggers(self) -> None:
+    def test_three_games_precision_hits_and_classic_builds(self) -> None:
+        # Victoria 3
         sweden_hits = self.router.select("一开始选瑞典有哪些好的套路")
         self.assertGreaterEqual(len(sweden_hits), 1)
         self.assertEqual(sweden_hits[0]["id"], "country_sweden")
@@ -779,9 +807,23 @@ class TestKnowledgeFolderAndRouter(unittest.TestCase):
         popular_hits = self.router.select("普鲁士和大清开局怎么玩")
         self.assertTrue(any(c["id"] == "country_popular_starts" for c in popular_hits))
 
-        # Generic filler questions MUST return empty list (zero token waste)
-        for generic_q in ("为什么会这样怎么办啊", "你好呀", "请问一下可以吗", "谢谢帮我看看"):
-            self.assertEqual(self.router.select(generic_q), [], f"False trigger on {generic_q!r}")
+        # Stellaris
+        st_router = KnowledgeRouter(resolve_path("knowledge/stellaris"))
+        st_virt = st_router.select("虚拟飞升精铺种田科研流开局怎么打")
+        self.assertTrue(any("tall" in c["id"] or "ascension" in c["id"] for c in st_virt))
+        st_crisis = st_router.select("终末天灾肃正协议和索林原虫怎么配船")
+        self.assertTrue(any("crisis" in c["id"] or "fleet" in c["id"] for c in st_crisis))
+        st_war = st_router.select("铁心灭绝者战狂流怎么开局")
+        self.assertTrue(any("wide_war" in c["id"] for c in st_war))
+
+        # Civilization VI
+        c6_router = KnowledgeRouter(resolve_path("knowledge/civ6"))
+        c6_sim = c6_router.select("德国汉萨工业区水渠水坝三角怎么摆")
+        self.assertTrue(any("districts" in c["id"] or "playstyles_sim" in c["id"] for c in c6_sim))
+        c6_gov = c6_router.select("老马马格努斯砍树和平伽拉先点哪个")
+        self.assertTrue(any("governors" in c["id"] for c in c6_gov))
+        c6_war = c6_router.select("匈牙利征兵一波流和雄伟壮丽爆铺怎么玩")
+        self.assertTrue(any("playstyles_war" in c["id"] for c in c6_war))
 
     def test_top2_scoring_and_session_dedup(self) -> None:
         cards = self.router.select("建筑部门一直亏钱，税收浪费怎么办")
@@ -795,8 +837,8 @@ class TestKnowledgeFolderAndRouter(unittest.TestCase):
 
     def test_plain_user_markdown_bom_crlf_and_save_note_hot_reload(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            kb_dir = Path(tmp) / "knowledge"
-            shutil.copytree(resolve_path("knowledge"), kb_dir)
+            kb_dir = Path(tmp) / "knowledge_vic3"
+            shutil.copytree(resolve_path("knowledge/vic3"), kb_dir)
 
             # Drop a frontmatter-less user .md note with Windows UTF-8 BOM + CRLF
             plain_note = kb_dir / "saved" / "奥地利双元帝国.md"
@@ -809,7 +851,7 @@ class TestKnowledgeFolderAndRouter(unittest.TestCase):
             (kb_dir / "saved" / "README.MD").write_text("should be ignored", encoding="utf-8")
 
             router = KnowledgeRouter(kb_dir)
-            self.assertEqual(len(router.cards), 12)
+            self.assertEqual(len(router.cards), 13)
 
             hits = router.select("奥地利怎么处理匈牙利")
             self.assertTrue(any("奥地利" in c["title"] for c in hits))
@@ -823,7 +865,7 @@ class TestKnowledgeFolderAndRouter(unittest.TestCase):
             )
             self.assertTrue(saved_path.exists())
             self.assertEqual(saved_path.parent.resolve(), (kb_dir / "saved").resolve())
-            self.assertEqual(len(router.cards), 13)
+            self.assertEqual(len(router.cards), 14)
 
             hot_hits = router.select("巴西咖啡怎么玩")
             self.assertGreaterEqual(len(hot_hits), 1)
@@ -1305,14 +1347,16 @@ class TestScreenCapturer(unittest.TestCase):
 
 
 class TestConfigAndModuleIntegrity(unittest.TestCase):
-    """Verifies config parity, BOM tolerance, syntax compilation, and UI/main integration."""
+    """Verifies config parity, 3-game profiles, BOM tolerance, Python 3.9 safety, and UI/main integration."""
 
     def test_config_json_matches_defaults_and_handles_bom_override(self) -> None:
         cfg = load_config()
         self.assertEqual(cfg, DEFAULT_CONFIG)
+        self.assertEqual(cfg["active_game"], "vic3")
+        self.assertEqual(set(cfg["games"].keys()), {"vic3", "stellaris", "civ6"})
         self.assertEqual(cfg["agy"]["model"], "gemini-helium")
         self.assertEqual(cfg["agy"]["effort"], "low")
-        self.assertEqual(cfg["agy"]["knowledge_path"], "knowledge")
+        self.assertEqual(cfg["agy"]["knowledge_path"], "knowledge/vic3")
         self.assertIs(cfg["voice"]["wake_by_voice"], False)
         self.assertEqual(cfg["voice"]["cue_volume"], 0.18)
         self.assertEqual(cfg["hotkeys"]["toggle_record"], "`")
@@ -1334,13 +1378,82 @@ class TestConfigAndModuleIntegrity(unittest.TestCase):
             self.assertIs(DEFAULT_CONFIG["voice"]["wake_by_voice"], False)
             self.assertEqual(DEFAULT_CONFIG["tts"]["voice"], "zh-CN-XiaoxiaoNeural")
 
-    def test_all_python_files_compile_and_ui_global_hotkey_entry_guard(self) -> None:
+    def test_three_game_profiles_persistence_and_agy_hot_switch(self) -> None:
+        cfg = load_config()
+        profiles = build_game_profiles(cfg)
+        self.assertEqual(list(profiles.keys()), ["vic3", "stellaris", "civ6"])
+        for gid, prof in profiles.items():
+            self.assertTrue(prof.knowledge_dir.is_dir(), f"Missing knowledge dir for {gid}")
+            self.assertTrue(prof.system_prompt.strip())
+            self.assertTrue(prof.whisper_initial_prompt.strip())
+
+        # Each game has a distinct dedicated AI prompt
+        self.assertEqual(len({p.system_prompt for p in profiles.values()}), 3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            self.assertEqual(load_last_active_game(tmp_dir, list(profiles.keys()), "vic3"), "vic3")
+            save_last_active_game(tmp_dir, "civ6")
+            self.assertEqual(load_last_active_game(tmp_dir, list(profiles.keys()), "vic3"), "civ6")
+            # Invalid saved value gracefully falls back to default
+            save_last_active_game(tmp_dir, "nonexistent_game")
+            self.assertEqual(load_last_active_game(tmp_dir, list(profiles.keys()), "stellaris"), "stellaris")
+
+            # Verify AgyStreamClient.switch_profile switches prompt, router, --add-dir, and resets process cleanly
+            fake_echo = (
+                "import json, sys\n"
+                "print(json.dumps({'event': 'init', 'init': {'conversation_id': 'c1'}}), flush=True)\n"
+                "for line in sys.stdin:\n"
+                "    msg = json.loads(line)\n"
+                "    content = msg['message']['content']\n"
+                "    print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': content}}), flush=True)\n"
+            )
+            client_cfg = dict(cfg["agy"])
+            client_cfg["raw_log_path"] = str(tmp_dir / "logs" / "agy_raw.log")
+            client = AgyStreamClient(client_cfg, screenshots_dir=tmp_dir / "shots")
+            self.addCleanup(client.close)
+
+            with patch.object(client, "_build_command", return_value=[sys.executable, "-u", "-c", fake_echo]):
+                vic_reply = client.ask("一开始选瑞典有哪些好的套路")
+                self.assertIn("维多利亚3", vic_reply)
+                self.assertIn("斯韦阿兰", vic_reply)
+
+            civ_prof = profiles["civ6"]
+            civ_router = KnowledgeRouter(civ_prof.knowledge_dir)
+            client.switch_profile(
+                system_prompt=civ_prof.system_prompt,
+                router=civ_router,
+                knowledge_dir=civ_prof.knowledge_dir,
+                history_context="存档[德国飞天]｜问:汉萨/答:水渠水坝",
+            )
+            with patch.object(client, "_resolve_executable", return_value="agy"):
+                cmd_after = client._build_command()
+            self.assertIn(str(civ_prof.knowledge_dir.resolve()), cmd_after)
+
+            with patch.object(client, "_build_command", return_value=[sys.executable, "-u", "-c", fake_echo]):
+                civ_reply = client.ask("德国汉萨工业区怎么摆")
+                self.assertIn("文明6", civ_reply)
+                self.assertIn("存档[德国飞天]", civ_reply)
+                self.assertNotIn("维多利亚3", civ_reply)
+
+    def test_all_python_files_compile_py39_safe_and_ui_entry_guard(self) -> None:
         py_files = [APP_ROOT / "main.py", *sorted((APP_ROOT / "src").glob("*.py")), Path(__file__).resolve()]
-        self.assertGreaterEqual(len(py_files), 10)
+        self.assertGreaterEqual(len(py_files), 11)
         for path in py_files:
             source = path.read_text(encoding="utf-8")
-            ast.parse(source, filename=str(path))
+            tree = ast.parse(source, filename=str(path))
             py_compile.compile(str(path), doraise=True)
+            # Enforce Python 3.9 compatibility across runtime modules
+            if path.parent.name == "src" or path.name == "main.py":
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                        if node.func.attr == "write_text":
+                            kw_names = {kw.arg for kw in node.keywords}
+                            self.assertNotIn(
+                                "newline",
+                                kw_names,
+                                f"Python 3.10+ write_text(newline=...) forbidden in {path}:{node.lineno}",
+                            )
 
         # Verify src.ui & main bind cleanly and _on_global_toggle_record respects text-entry focus
         fake_ctk = types.ModuleType("customtkinter")
@@ -1363,16 +1476,13 @@ class TestConfigAndModuleIntegrity(unittest.TestCase):
                 toggle_record=MagicMock(),
                 focus_get=lambda: inner_entry,
             )
-            # Typing in inner entry -> must NOT hijack `/· hotkey
             ui_mod.Vic3AssistantApp._on_global_toggle_record(fake_app)
             fake_app.toggle_record.assert_not_called()
 
-            # Focus on outer CTkEntry -> must NOT hijack `/· hotkey
             fake_app.focus_get = lambda: outer_entry
             ui_mod.Vic3AssistantApp._on_global_toggle_record(fake_app)
             fake_app.toggle_record.assert_not_called()
 
-            # Game window focused (Tkinter focus_get() returns None) -> triggers toggle_record
             fake_app.focus_get = lambda: None
             ui_mod.Vic3AssistantApp._on_global_toggle_record(fake_app)
             fake_app.toggle_record.assert_called_once()
