@@ -1,6 +1,8 @@
 @echo off
 chcp 65001 >nul
 setlocal
+set PYTHONUTF8=1
+set PYTHONIOENCODING=utf-8
 
 cd /d "%~dp0"
 
@@ -16,12 +18,10 @@ if not exist ".venv" (
 
 call .venv\Scripts\activate.bat
 
-echo [2/3] 检查并安装依赖...
+echo [2/3] 检查并更新依赖...
 pip install -q -r requirements.txt
 if errorlevel 1 (
-    echo 依赖安装失败，请检查网络连接。
-    pause
-    exit /b 1
+    echo [提示] 依赖更新失败（可能离线），尝试使用已有环境直接启动...
 )
 
 echo [3/3] 启动《维多利亚 3》Helium 语音助手...

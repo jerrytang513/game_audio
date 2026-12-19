@@ -1,51 +1,45 @@
 # 《维多利亚 3》实时语音助手 (Antigravity Helium)
 
-专为双屏玩《维多利亚 3》(Victoria 3) 设计的 Windows 轻量副屏语音助手：
+专为双屏玩《维多利亚 3》(Victoria 3 · 1.9+) 设计的 Windows 轻量副屏语音助手：
 
-- **直接调用当前 Antigravity 账户的 Gemini Helium 模型**：通过本机 `agy` CLI 的常驻 `stream-json` 模式连接，走你当前 Antigravity 订阅配额，**不需要**额外申请 `GEMINI_API_KEY`。
-- **离线实时语音口令监听**（低 CPU 占用，不拖慢游戏）：
-  - 说 **「开始」** → 滴声提示，开始录你的问题
-  - 说 **「结束」** → 自动发给 Helium，并在副屏小窗口流式显示极其简短的中文操作建议
-  - 说 **「截图」** → 仅截取**主屏幕**（游戏画面），并在副屏显示缩略图，自动附带到下一次提问中（也可以在录音途中说「截图」）
-- **全局快捷键备用**（游戏 BGM 吵闹时也能直接触发，无需切屏）：
-  - `F9`：开始 / 结束录音
-  - `F10`：立刻截取主屏幕
-  - `F8`：暂停 / 恢复语音监听
-- **副屏常驻深色小窗**：支持音量实时条、截图预览、流式文字回复、可选置顶、可选离线语音播报（TTS）以及直接打字追问。
+- **直连当前 Antigravity 账户的 Gemini Helium 模型（极省 Token）**：
+  - 默认锁定 `agy --model gemini-helium --effort low --input-format stream-json --output-format stream-json --mode auto`，走当前账户配额，免 API Key。
+  - 命中「深度规划 / 长期规划 / 详细分析 / 大战复盘」时自动走独立一次性 `medium` 深度思考，不污染主会话。
+  - 原始事件自动记入 `logs/agy_raw.log`（512KB 自动滚动），便于排查。
+- **本地 `knowledge/` 攻略文件夹（含瑞典/热门国家开局 + 一键缓存省 Token）**：
+  - 预置 11 张 1.9+ 高密度中文 Markdown 攻略卡（9 大核心系统 + **瑞典开局** + **比利时/普鲁士/日本/大清/美国** 开局），存放在 [knowledge/](knowledge/)。
+  - 你可以把任意 `.md` 攻略直接扔进 `knowledge/`，也可以在窗口点 **「⭐ 存攻略」** 把 AI 查过的回答缓存到 `knowledge/saved/`，下次问到同主题直接本地命中、零搜索省 Token！
+  - 同会话内卡片自动去重 + 0 命中不注入 + 6 轮/2 图后台异步重置与零延迟预热。
+- **持久化对话存档与跨重启自动复原 (`history/`)**：
+  - 每次问答自动保存，支持多游戏存档局切换（如 `瑞典1836`、`普鲁士统一`）。
+  - 下次打开游戏启动助手时，自动恢复聊天窗口记录，并把最近 3 轮浓缩摘要（≤240 字）带入 Helium 首轮上下文，AI 立刻记得你上次玩到哪了。
+- **柔和提示音 + 多引擎自然中文语音播报 (TTS)**：
+  - 彻底告别刺耳蜂鸣：采用柔和正弦波淡入淡出和弦提示音（`voice.cue_volume` 默认 `0.18`）。
+  - 内置免费微软神经语音 **`edge-tts`**（晓晓 / 云希 / 云健 / 晓伊，无需 API Key、零 ffmpeg），断网自动无缝降级到 Windows 离线 SAPI5；播报时自动防回声静音，开口或按快捷键立即打断。
+- **主屏 JPEG 1440px Q80 截图 + Esc 下方 `` ` / · `` 快捷键触发（零误触、待机 0% CPU）**：
+  - **按一下键盘左上角 Esc 下方的 `` ` / · `` 键**（中英文输入法通用，底层识别 Windows `VK_OEM_3`）→ 柔和提示音响起开始说话；**再按一次 `` ` / · `` 键**（或说「结束」）立即发送给 Helium。
+  - 录音途中说 **「截图」** 或随时按 **`Ctrl+F10`** 截取主屏；**`Ctrl+F8`** 暂停/恢复麦克风（已取消平时待机监听「开始」，彻底防误触；如需恢复语音唤醒可在 `config.json` 改 `voice.wake_by_voice: true`）。
+
+---
+
+## Token 消耗与续航估算（每小时 25 轮，含 30% 截图）
+
+- **优化后消耗**：每小时约 **~172K input（>70% 命中 Prefix Cache）+ ~5.2K output+thinking**，比长会话全量塞 Prompt 节省 **75%~80% 配额**。
+- **各档位大致续航**：
+  - **Free / Google AI Plus**（每周刷新）：约 **6~12 小时/周**
+  - **付费 Google AI Pro**（每 5 小时刷新 + 周限）：单次 5 小时连玩基本无压力，约 **30~60+ 小时/周**
+  - **Google AI Ultra**：基本无限畅玩
 
 ---
 
 ## 快速开始 (Windows)
 
-### 1. 前置条件
-1. **Python 3.10+**（安装时勾选 `Add Python to PATH`）
-2. **Antigravity CLI (`agy`)** 已安装并登录你的 Google 账号：
+1. 确保已安装 Python 3.10+ 和 Antigravity CLI（并在终端运行过一次 `agy` 完成登录）。
+2. 拉取或更新仓库并启动：
    ```powershell
-   agy --version
+   git clone https://github.com/jerrytang513/game_audio.git
+   cd game_audio
+   .\run_windows.bat
    ```
-   如果还没登录，先在终端运行一次 `agy` 按提示完成 Google 登录即可。
-
-### 2. 一键启动
-直接双击项目目录里的 **`run_windows.bat`**（或在 PowerShell 中运行）：
-```powershell
-.\run_windows.bat
-```
-- 首次启动会自动创建 `.venv` 虚拟环境、安装依赖，并在窗口打开后自动下载轻量离线中文语音模型 `vosk-model-small-cn-0.22`（约 42MB）。
-- 把弹出的小窗口拖到你的**第二个屏幕**上，就可以边玩《维多利亚 3》边语音提问了！
-
-### 3. 离线模拟测试（不消耗配额）
-想先测试麦克风、口令和截图界面：
-```powershell
-.\run_windows.bat --mock
-```
-
----
-
-## 常用配置 (`config.json`)
-
-你可以直接编辑 [config.json](config.json) 调整：
-- **`agy.model` / `agy.effort`**：默认 `gemini-helium` + `low`（响应最快）；如果需要更深度战略分析可改为 `medium` 或 `gemini-4-neon`。
-- **`voice.start_keywords` / `stop_keywords` / `screenshot_keywords`**：自定义触发口令。
-- **`voice.engine`**：默认 `vosk`（极低 CPU 占用、秒出字）。如果你想对游戏专有名词识别更准，可以取消 `requirements.txt` 中 `faster-whisper` 的注释，并把 `voice.engine` 改为 `"faster-whisper"`（此时仍由 Vosk 负责超低耗口令触发，录完后交给 Whisper 转写）。
-- **`screenshot.monitor_index`**：默认 `1`（Windows 主屏幕）。如果你的游戏开在另一块屏上，改成 `2` 即可。
-- **`ui.font_size` / `ui.tts_enabled`**：调节副屏字体大小，或默认开启语音播报。
+   如果之前已经 clone 过，在目录里执行 `git pull` 再双击 `run_windows.bat` 即可自动更新依赖。
+3. 把小窗口拖到副屏即可开始游玩；加 `--mock` 可离线模拟测试界面、提示音、TTS 与历史复原。

@@ -2,20 +2,31 @@
 
 from __future__ import annotations
 
+import queue
 import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import customtkinter as ctk
 from PIL import Image
 
 from .agy_client import AgyClientError, AgyStreamClient, MockAgyClient
-from .audio_feedback import LocalTTS, play_cue
+from .audio_feedback import VoiceSpeaker, play_cue
 from .config import resolve_path
-from .hotkeys import GlobalHotkeyManager
+from .history_store import HistoryStore
+from .hotkeys import GlobalHotkeyManager, format_hotkey_label
+from .knowledge_router import KnowledgeRouter
 from .screen_capture import ScreenCapturer
 from .voice_engine import VoiceListener
+
+VOICE_PRESETS: list[tuple[str, str, str]] = [
+    ("晓晓 (微软女声)", "auto", "zh-CN-XiaoxiaoNeural"),
+    ("云希 (清朗男声)", "auto", "zh-CN-YunxiNeural"),
+    ("云健 (参谋男声)", "auto", "zh-CN-YunjianNeural"),
+    ("晓伊 (活泼女声)", "auto", "zh-CN-XiaoyiNeural"),
+    ("系统离线 (SAPI)", "sapi", "zh-CN-XiaoxiaoNeural"),
+]
 
 
 class Vic3AssistantApp(ctk.CTk):
@@ -27,37 +38,65 @@ class Vic3AssistantApp(ctk.CTk):
         self.mock_mode = mock_mode
         ui_cfg = cfg["ui"]
         voice_cfg = cfg["voice"]
+        tts_cfg = cfg.get("tts", {})
         shot_cfg = cfg["screenshot"]
+        hist_cfg = cfg.get("history", {})
+        hk_cfg = cfg["hotkeys"]
 
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
 
         self.title("维多利亚 3 · Helium 语音助手" + (" [模拟模式]" if mock_mode else ""))
-        w = int(ui_cfg.get("window_width", 460))
-        h = int(ui_cfg.get("window_height", 740))
+        w = int(ui_cfg.get("window_width", 480))
+        h = int(ui_cfg.get("window_height", 780))
         self.geometry(f"{w}x{h}")
-        self.minsize(400, 560)
+        self.minsize(420, 600)
         self._always_on_top = bool(ui_cfg.get("always_on_top", False))
         self.attributes("-topmost", self._always_on_top)
 
         self._font_size = int(ui_cfg.get("font_size", 14))
         self._beep_enabled = bool(voice_cfg.get("beep_feedback", True))
+        self._cue_volume = float(voice_cfg.get("cue_volume", 0.18))
+        self._rec_hk_label = format_hotkey_label(str(hk_cfg.get("toggle_record", "`")))
+        self._shot_hk_label = format_hotkey_label(str(hk_cfg.get("take_screenshot", "ctrl+f10")))
+        self._listen_hk_label = format_hotkey_label(str(hk_cfg.get("toggle_listen", "ctrl+f8")))
+
         self._pending_screenshot: Path | None = None
         self._thumb_photo: ctk.CTkImage | None = None
         self._busy = False
+        self._closing = False
+        self._ui_queue: queue.Queue[Callable[[], None]] = queue.Queue()
+        self._last_qa: tuple[str, str] | None = None
 
         # Core services
         screenshots_dir = resolve_path(str(shot_cfg.get("save_dir", "screenshots")))
         self.capturer = ScreenCapturer(shot_cfg, screenshots_dir)
-        self.tts = LocalTTS(enabled=bool(ui_cfg.get("tts_enabled", False)))
+
+        history_dir = resolve_path(str(hist_cfg.get("save_dir", "history")))
+        self.history = HistoryStore(history_dir)
+        self._restore_turns = int(hist_cfg.get("restore_turns", 3))
+        self._restore_max_chars = int(hist_cfg.get("restore_max_chars", 240))
+        self._ui_load_messages = int(hist_cfg.get("ui_load_messages", 50))
+
+        kb_path_str = str(cfg["agy"].get("knowledge_path") or cfg["agy"].get("knowledge_dir") or "knowledge")
+        self.router = KnowledgeRouter(resolve_path(kb_path_str))
+
+        tts_enabled = bool(tts_cfg.get("enabled", ui_cfg.get("tts_enabled", True)))
+        self.tts = VoiceSpeaker(
+            enabled=tts_enabled,
+            tts_cfg=tts_cfg,
+            on_speaking_changed=self._on_tts_speaking_changed,
+            on_status=self._on_status_message,
+        )
 
         if mock_mode:
-            self.agy: AgyStreamClient | MockAgyClient = MockAgyClient()
+            self.agy: AgyStreamClient | MockAgyClient = MockAgyClient(router=self.router)
         else:
             self.agy = AgyStreamClient(
                 agy_cfg=cfg["agy"],
                 screenshots_dir=screenshots_dir,
                 on_log=self._on_agy_log,
+                router=self.router,
             )
 
         model_dir = resolve_path(str(voice_cfg.get("vosk_model_dir", "models/vosk-model-small-cn-0.22")))
@@ -70,46 +109,119 @@ class Vic3AssistantApp(ctk.CTk):
             on_partial_text=self._on_voice_partial,
             on_level=self._on_mic_level,
             on_status=self._on_status_message,
+            on_cancel_record=self._on_voice_cancel,
         )
 
         self.hotkeys = GlobalHotkeyManager(
-            hotkeys_cfg=cfg["hotkeys"],
-            on_toggle_record=lambda: self.after(0, self.toggle_record),
-            on_screenshot=lambda: self.after(0, self.take_screenshot),
-            on_toggle_listen=lambda: self.after(0, self.toggle_listen),
+            hotkeys_cfg=hk_cfg,
+            on_toggle_record=lambda: self._enqueue_ui(self._on_global_toggle_record),
+            on_screenshot=lambda: self._enqueue_ui(self.take_screenshot),
+            on_toggle_listen=lambda: self._enqueue_ui(self.toggle_listen),
             on_status=self._on_status_message,
         )
 
         self._build_layout()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
-        # Start background listeners
+        # Restore previous campaign history and inject compact summary into Helium
+        self._restore_active_session_ui()
+
+        # Start main-thread UI queue pump and defer background listeners until mainloop starts
+        self.after(30, self._drain_ui_queue)
+        self.after(120, self._start_background_services)
+
+    def _enqueue_ui(self, fn: Callable[[], None]) -> None:
+        if not self._closing:
+            self._ui_queue.put(fn)
+
+    def _drain_ui_queue(self) -> None:
+        if self._closing:
+            return
+        for _ in range(60):
+            try:
+                fn = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                fn()
+            except Exception:
+                pass
+        if not self._closing:
+            self.after(30, self._drain_ui_queue)
+
+    def _start_background_services(self) -> None:
+        if self._closing:
+            return
         self.voice.start()
         self.hotkeys.start()
-        self._append_system(
-            "已启动！把这个窗口拖到副屏即可。\n"
-            "• 说「开始」说话，说「结束」发给 Helium\n"
-            "• 说「截图」截取主屏（可配合提问）\n"
-            "• 备用快捷键：F9 录音切换 / F10 截主屏 / F8 暂停监听"
-        )
 
     def _build_layout(self) -> None:
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(2, weight=1)
+        self.grid_rowconfigure(3, weight=1)
+
+        # 0. Campaign / Archive restore bar
+        session_bar = ctk.CTkFrame(self, corner_radius=10)
+        session_bar.grid(row=0, column=0, padx=12, pady=(10, 4), sticky="ew")
+        session_bar.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            session_bar,
+            text="📂 存档局:",
+            font=ctk.CTkFont(size=12, weight="bold"),
+        ).grid(row=0, column=0, padx=(10, 6), pady=6)
+
+        sessions = self.history.list_sessions()
+        active_session = self.history.get_active_session()
+        self.session_var = ctk.StringVar(value=active_session)
+        self.session_menu = ctk.CTkOptionMenu(
+            session_bar,
+            values=sessions,
+            variable=self.session_var,
+            command=self._on_session_selected,
+            height=28,
+        )
+        self.session_menu.grid(row=0, column=1, padx=4, pady=6, sticky="ew")
+
+        self.new_session_btn = ctk.CTkButton(
+            session_bar,
+            text="+ 新局",
+            width=64,
+            height=28,
+            fg_color="#334155",
+            hover_color="#475569",
+            command=self._create_new_session_dialog,
+        )
+        self.new_session_btn.grid(row=0, column=2, padx=(4, 4), pady=6)
+
+        self.save_note_btn = ctk.CTkButton(
+            session_bar,
+            text="⭐ 存攻略",
+            width=74,
+            height=28,
+            fg_color="#0f766e",
+            hover_color="#115e59",
+            command=self.save_last_qa_to_knowledge,
+        )
+        self.save_note_btn.grid(row=0, column=3, padx=(2, 8), pady=6)
 
         # 1. Top status card
         top = ctk.CTkFrame(self, corner_radius=12)
-        top.grid(row=0, column=0, padx=12, pady=(12, 6), sticky="ew")
+        top.grid(row=1, column=0, padx=12, pady=4, sticky="ew")
         top.grid_columnconfigure(0, weight=1)
 
+        idle_text = (
+            "🟢 待机监听中 · 说「开始」或「截图」"
+            if self.voice.wake_by_voice
+            else f"🟢 就绪 · 按 Esc 下方 {self._rec_hk_label} 开始/结束提问"
+        )
         self.status_badge = ctk.CTkLabel(
             top,
-            text="🟢 待机监听中 · 说「开始」或「截图」",
+            text=idle_text,
             font=ctk.CTkFont(size=15, weight="bold"),
             text_color="#4ade80",
             anchor="w",
         )
-        self.status_badge.grid(row=0, column=0, padx=12, pady=(10, 4), sticky="ew")
+        self.status_badge.grid(row=0, column=0, padx=12, pady=(8, 4), sticky="ew")
 
         self.mic_bar = ctk.CTkProgressBar(top, height=8)
         self.mic_bar.set(0.0)
@@ -117,18 +229,18 @@ class Vic3AssistantApp(ctk.CTk):
 
         self.live_hint = ctk.CTkLabel(
             top,
-            text="正在初始化离线语音模型...",
+            text=f"本地攻略库已加载 {len(self.router.cards)} 张卡片，正在启动离线语音...",
             font=ctk.CTkFont(size=12),
             text_color="#94a3b8",
             anchor="w",
-            wraplength=410,
+            wraplength=430,
             justify="left",
         )
-        self.live_hint.grid(row=2, column=0, padx=12, pady=(0, 10), sticky="ew")
+        self.live_hint.grid(row=2, column=0, padx=12, pady=(0, 8), sticky="ew")
 
         # 2. Pending screenshot preview strip (hidden until a screenshot is taken)
         self.shot_frame = ctk.CTkFrame(self, corner_radius=10, fg_color="#1e293b")
-        self.shot_frame.grid(row=1, column=0, padx=12, pady=4, sticky="ew")
+        self.shot_frame.grid(row=2, column=0, padx=12, pady=4, sticky="ew")
         self.shot_frame.grid_columnconfigure(1, weight=1)
 
         self.shot_thumb_label = ctk.CTkLabel(self.shot_frame, text="", width=128, height=72)
@@ -162,24 +274,24 @@ class Vic3AssistantApp(ctk.CTk):
             font=ctk.CTkFont(size=self._font_size),
             wrap="word",
         )
-        self.chat_box.grid(row=2, column=0, padx=12, pady=6, sticky="nsew")
+        self.chat_box.grid(row=3, column=0, padx=12, pady=6, sticky="nsew")
         self.chat_box.configure(state="disabled")
 
-        # 4. Action buttons + text input
+        # 4. Action buttons + voice selector + text input
         controls = ctk.CTkFrame(self, corner_radius=12)
-        controls.grid(row=3, column=0, padx=12, pady=(6, 12), sticky="ew")
+        controls.grid(row=4, column=0, padx=12, pady=(4, 12), sticky="ew")
         controls.grid_columnconfigure((0, 1, 2), weight=1)
 
         self.record_btn = ctk.CTkButton(
             controls,
-            text="🎙️ 录音 (F9)",
+            text=f"🎙️ 录音 ({self._rec_hk_label})",
             command=self.toggle_record,
         )
         self.record_btn.grid(row=0, column=0, padx=(8, 4), pady=(8, 4), sticky="ew")
 
         self.shot_btn = ctk.CTkButton(
             controls,
-            text="📸 截主屏 (F10)",
+            text=f"📸 截主屏 ({self._shot_hk_label})",
             fg_color="#0f766e",
             hover_color="#115e59",
             command=self.take_screenshot,
@@ -188,7 +300,7 @@ class Vic3AssistantApp(ctk.CTk):
 
         self.listen_btn = ctk.CTkButton(
             controls,
-            text="⏸️ 暂停监听 (F8)",
+            text=f"⏸️ 暂停 ({self._listen_hk_label})",
             fg_color="#475569",
             hover_color="#64748b",
             command=self.toggle_listen,
@@ -198,11 +310,25 @@ class Vic3AssistantApp(ctk.CTk):
         self.tts_btn = ctk.CTkButton(
             controls,
             text="🔊 播报: 开" if self.tts.enabled else "🔇 播报: 关",
-            fg_color="#334155",
-            hover_color="#475569",
+            fg_color="#1d4ed8" if self.tts.enabled else "#334155",
+            hover_color="#1e40af" if self.tts.enabled else "#475569",
             command=self.toggle_tts,
         )
         self.tts_btn.grid(row=1, column=0, padx=(8, 4), pady=4, sticky="ew")
+
+        # TTS voice dropdown
+        initial_label = self._match_voice_preset_label()
+        self.voice_preset_var = ctk.StringVar(value=initial_label)
+        self.voice_menu = ctk.CTkOptionMenu(
+            controls,
+            values=[p[0] for p in VOICE_PRESETS],
+            variable=self.voice_preset_var,
+            command=self._on_voice_preset_changed,
+            fg_color="#334155",
+            button_color="#475569",
+            button_hover_color="#64748b",
+        )
+        self.voice_menu.grid(row=1, column=1, padx=4, pady=4, sticky="ew")
 
         self.topmost_btn = ctk.CTkButton(
             controls,
@@ -211,16 +337,7 @@ class Vic3AssistantApp(ctk.CTk):
             hover_color="#475569",
             command=self.toggle_topmost,
         )
-        self.topmost_btn.grid(row=1, column=1, padx=4, pady=4, sticky="ew")
-
-        self.reset_btn = ctk.CTkButton(
-            controls,
-            text="🔄 新对话",
-            fg_color="#334155",
-            hover_color="#475569",
-            command=self.reset_conversation,
-        )
-        self.reset_btn.grid(row=1, column=2, padx=(4, 8), pady=4, sticky="ew")
+        self.topmost_btn.grid(row=1, column=2, padx=(4, 8), pady=4, sticky="ew")
 
         input_row = ctk.CTkFrame(controls, fg_color="transparent")
         input_row.grid(row=2, column=0, columnspan=3, padx=8, pady=(4, 8), sticky="ew")
@@ -230,10 +347,113 @@ class Vic3AssistantApp(ctk.CTk):
         self.entry.grid(row=0, column=0, padx=(0, 6), sticky="ew")
         self.entry.bind("<Return>", lambda _e: self._submit_text_entry())
 
-        self.send_btn = ctk.CTkButton(input_row, text="发送", width=68, command=self._submit_text_entry)
-        self.send_btn.grid(row=0, column=1)
+        self.send_btn = ctk.CTkButton(input_row, text="发送", width=64, command=self._submit_text_entry)
+        self.send_btn.grid(row=0, column=1, padx=(0, 4))
 
-    # ---- UI text helpers ----
+        self.reset_btn = ctk.CTkButton(
+            input_row,
+            text="🔄 重置上下文",
+            width=92,
+            fg_color="#334155",
+            hover_color="#475569",
+            command=self.reset_conversation,
+        )
+        self.reset_btn.grid(row=0, column=2)
+
+    def _match_voice_preset_label(self) -> str:
+        cur_engine = str(self.cfg.get("tts", {}).get("engine", "auto")).lower()
+        cur_voice = str(self.cfg.get("tts", {}).get("voice", "zh-CN-XiaoxiaoNeural"))
+        if cur_engine == "sapi":
+            return VOICE_PRESETS[-1][0]
+        for label, _eng, voice_id in VOICE_PRESETS:
+            if voice_id == cur_voice:
+                return label
+        return VOICE_PRESETS[0][0]
+
+    # ---- Session Archive & Restore ----
+
+    def _clear_chat_box(self) -> None:
+        self.chat_box.configure(state="normal")
+        self.chat_box.delete("1.0", "end")
+        self.chat_box.configure(state="disabled")
+
+    def _restore_active_session_ui(self) -> None:
+        self._clear_chat_box()
+        active = self.history.get_active_session()
+        messages = self.history.load_messages(limit=self._ui_load_messages)
+        self._last_qa = self.history.get_last_turn()
+
+        if messages:
+            self._append_system(f"已自动复原存档局「{active}」的最近 {len(messages)} 条对话记录。")
+            for msg in messages:
+                ts = str(msg.get("timestamp", ""))[-8:] or "--:--:--"
+                role = msg.get("role")
+                text = str(msg.get("text", ""))
+                shot = msg.get("screenshot")
+                if role == "user":
+                    shot_tag = f" [附截图: {Path(shot).name}]" if shot else ""
+                    self._insert_chat(f"[{ts} 你]{shot_tag}\n{text}\n\n")
+                elif role == "assistant":
+                    self._insert_chat(f"[Helium]\n{text}\n\n")
+        else:
+            if self.voice.wake_by_voice:
+                guide_line = "• 说「开始」说话，说「结束」发给 Helium；说「截图」拍主屏"
+            else:
+                guide_line = f"• 按键盘左上角 Esc 下方 {self._rec_hk_label} 开始说话，再按一次（或说「结束」）发送"
+            self._append_system(
+                f"当前存档局「{active}」已就绪（已加载 {len(self.router.cards)} 张本地攻略卡）。\n"
+                f"{guide_line}\n"
+                f"• 录音中说「截图」或随时按 {self._shot_hk_label} 截取主屏；{self._listen_hk_label} 暂停/恢复麦克风"
+            )
+
+        restore_ctx = self.history.build_restore_context(
+            max_turns=self._restore_turns,
+            max_chars=self._restore_max_chars,
+        )
+        self.agy.set_initial_history_context(restore_ctx)
+
+    def _on_session_selected(self, session_name: str) -> None:
+        if self._busy:
+            self.session_var.set(self.history.get_active_session())
+            return
+        self.tts.interrupt()
+        self.history.switch_session(session_name)
+        self.clear_screenshot()
+        self._restore_active_session_ui()
+
+    def _create_new_session_dialog(self) -> None:
+        if self._busy:
+            return
+        dialog = ctk.CTkInputDialog(
+            text="输入新游戏局名称（例如：瑞典1836、普鲁士统一）：",
+            title="新建存档局",
+        )
+        name = dialog.get_input()
+        if not name or not name.strip():
+            return
+        self.tts.interrupt()
+        created = self.history.create_session(name.strip(), switch=True)
+        self.session_menu.configure(values=self.history.list_sessions())
+        self.session_var.set(created)
+        self.clear_screenshot()
+        self._restore_active_session_ui()
+
+    def save_last_qa_to_knowledge(self) -> None:
+        if not self._last_qa:
+            self.live_hint.configure(text="当前还没有可保存的问答记录。")
+            return
+        q, a = self._last_qa
+        title = q.strip()[:24] or "自定义攻略"
+        keywords = [w for w in (title[:8],) if w]
+        content = f"问：{q.strip()}\n答：{a.strip()}"
+        try:
+            saved_path = self.router.save_note(title=title, keywords=keywords, content=content)
+            self._append_system(f"已缓存到本地攻略库：{saved_path.name}（下次提问将优先本地命中，节省 Token）")
+            self.live_hint.configure(text=f"本地攻略库已更新（共 {len(self.router.cards)} 张卡）")
+        except Exception as exc:
+            self._append_system(f"保存攻略失败：{exc}")
+
+    # ---- UI text & status helpers ----
 
     def _insert_chat(self, text: str) -> None:
         self.chat_box.configure(state="normal")
@@ -248,46 +468,84 @@ class Vic3AssistantApp(ctk.CTk):
     def _set_status_badge(self, text: str, color: str) -> None:
         self.status_badge.configure(text=text, text_color=color)
 
-    # ---- Callbacks from VoiceListener (background thread -> main thread) ----
+    def _restore_idle_badge(self) -> None:
+        if self.voice.paused:
+            self._set_status_badge("⚪ 语音功能已暂停", "#94a3b8")
+        elif self.tts.is_speaking:
+            self._set_status_badge("🔊 语音播报中（已防回声静音）...", "#38bdf8")
+        elif self.voice.wake_by_voice:
+            self._set_status_badge("🟢 待机监听中 · 说「开始」或「截图」", "#4ade80")
+        else:
+            self._set_status_badge(f"🟢 就绪 · 按 Esc 下方 {self._rec_hk_label} 开始/结束提问", "#4ade80")
+
+    # ---- Callbacks from background threads -> main thread via Queue ----
 
     def _on_mic_level(self, level: float) -> None:
-        self.after(0, lambda: self.mic_bar.set(level))
+        self._enqueue_ui(lambda lv=level: self.mic_bar.set(lv))
 
     def _on_status_message(self, msg: str) -> None:
-        self.after(0, lambda: self.live_hint.configure(text=msg))
+        self._enqueue_ui(lambda m=msg: self.live_hint.configure(text=m))
 
     def _on_agy_log(self, msg: str) -> None:
-        # Keep stderr/debug logs unobtrusive in the hint bar
-        if "stderr" in msg:
-            self.after(0, lambda: self.live_hint.configure(text=msg[:120]))
+        if "stderr" in msg or "usage" in msg or "warn" in msg:
+            self._enqueue_ui(lambda m=msg[:120]: self.live_hint.configure(text=m))
 
     def _on_voice_partial(self, partial: str) -> None:
-        self.after(0, lambda: self.live_hint.configure(text=f"正在听：{partial}"))
+        self._enqueue_ui(lambda p=partial: self.live_hint.configure(text=f"正在听：{p}"))
 
     def _on_voice_start(self) -> None:
-        play_cue("start", self._beep_enabled)
-        self.after(0, self._ui_recording_started)
+        self.tts.interrupt()
+        play_cue("start", self._beep_enabled, volume=self._cue_volume)
+        self._enqueue_ui(self._ui_recording_started)
 
     def _on_voice_stop(self, transcript: str) -> None:
-        play_cue("stop", self._beep_enabled)
-        self.after(0, lambda: self._ui_recording_stopped(transcript))
+        play_cue("stop", self._beep_enabled, volume=self._cue_volume)
+        self._enqueue_ui(lambda t=transcript: self._ui_recording_stopped(t))
+
+    def _on_voice_cancel(self) -> None:
+        self._enqueue_ui(self._ui_recording_cancelled)
 
     def _on_voice_screenshot(self) -> None:
-        self.after(0, self.take_screenshot)
+        self._enqueue_ui(self.take_screenshot)
+
+    def _on_tts_speaking_changed(self, speaking: bool) -> None:
+        self.voice.set_tts_muted(speaking)
+        self._enqueue_ui(lambda s=speaking: self._ui_tts_speaking_changed(s))
 
     # ---- Main-thread UI state transitions ----
 
+    def _ui_tts_speaking_changed(self, speaking: bool) -> None:
+        if not self._busy and not self.voice.is_recording:
+            if speaking:
+                self._set_status_badge("🔊 语音播报中（已防回声静音）...", "#38bdf8")
+            else:
+                self._restore_idle_badge()
+
     def _ui_recording_started(self) -> None:
-        self._set_status_badge("🔴 录音中... 说「结束」或按 F9 发送", "#f87171")
-        self.record_btn.configure(text="⏹️ 结束 (F9)", fg_color="#dc2626", hover_color="#b91c1c")
-        self.live_hint.configure(text="请说出你的问题...")
+        self._set_status_badge(f"🔴 录音中... 再按 {self._rec_hk_label} 或说「结束」发送", "#f87171")
+        self.record_btn.configure(
+            text=f"⏹️ 结束 ({self._rec_hk_label})",
+            fg_color="#dc2626",
+            hover_color="#b91c1c",
+        )
+        self.live_hint.configure(text="请说出你的问题（中途可说「截图」拍主屏）...")
+
+    def _ui_recording_cancelled(self) -> None:
+        self.record_btn.configure(
+            text=f"🎙️ 录音 ({self._rec_hk_label})",
+            fg_color="#1f6aa5",
+            hover_color="#144870",
+        )
+        self._restore_idle_badge()
+        self.live_hint.configure(text="录音已取消。")
 
     def _ui_recording_stopped(self, transcript: str) -> None:
-        self.record_btn.configure(text="🎙️ 录音 (F9)", fg_color="#1f6aa5", hover_color="#144870")
-        if self.voice.paused:
-            self._set_status_badge("⚪ 语音监听已暂停", "#94a3b8")
-        else:
-            self._set_status_badge("🟢 待机监听中 · 说「开始」或「截图」", "#4ade80")
+        self.record_btn.configure(
+            text=f"🎙️ 录音 ({self._rec_hk_label})",
+            fg_color="#1f6aa5",
+            hover_color="#144870",
+        )
+        self._restore_idle_badge()
 
         question = transcript.strip()
         if not question:
@@ -297,20 +555,33 @@ class Vic3AssistantApp(ctk.CTk):
 
     # ---- User Actions ----
 
+    def _on_global_toggle_record(self) -> None:
+        """Ignore bare `/· hotkey while the user is actively typing in our own text entry."""
+        try:
+            focused = self.focus_get()
+            entry_widget = getattr(self.entry, "_entry", self.entry)
+            if focused is not None and focused in (self.entry, entry_widget):
+                return
+        except Exception:
+            pass
+        self.toggle_record()
+
     def toggle_record(self) -> None:
         if self._busy:
             return
+        self.tts.interrupt()
         self.voice.toggle_manual_recording()
 
     def take_screenshot(self) -> None:
         try:
             shot_path = self.capturer.capture()
-            play_cue("screenshot", self._beep_enabled)
+            play_cue("screenshot", self._beep_enabled, volume=self._cue_volume)
             self._pending_screenshot = shot_path
 
-            img = Image.open(shot_path)
-            img.thumbnail((128, 72))
-            self._thumb_photo = ctk.CTkImage(light_image=img, dark_image=img, size=img.size)
+            with Image.open(shot_path) as img:
+                thumb = img.copy()
+            thumb.thumbnail((128, 72))
+            self._thumb_photo = ctk.CTkImage(light_image=thumb, dark_image=thumb, size=thumb.size)
             self.shot_thumb_label.configure(image=self._thumb_photo, text="")
             ts = datetime.now().strftime("%H:%M:%S")
             self.shot_info_label.configure(
@@ -319,7 +590,7 @@ class Vic3AssistantApp(ctk.CTk):
             self.shot_frame.grid()
             self.live_hint.configure(text=f"主屏截图已保存：{shot_path.name}")
         except Exception as exc:
-            play_cue("error", self._beep_enabled)
+            play_cue("error", self._beep_enabled, volume=self._cue_volume)
             self._append_system(f"截图失败：{exc}")
 
     def clear_screenshot(self) -> None:
@@ -331,16 +602,28 @@ class Vic3AssistantApp(ctk.CTk):
         new_paused = not self.voice.paused
         self.voice.set_paused(new_paused)
         if new_paused:
-            self.listen_btn.configure(text="▶️ 恢复监听 (F8)")
-            self._set_status_badge("⚪ 语音监听已暂停", "#94a3b8")
+            self.listen_btn.configure(text=f"▶️ 恢复 ({self._listen_hk_label})")
         else:
-            self.listen_btn.configure(text="⏸️ 暂停监听 (F8)")
-            self._set_status_badge("🟢 待机监听中 · 说「开始」或「截图」", "#4ade80")
+            self.listen_btn.configure(text=f"⏸️ 暂停 ({self._listen_hk_label})")
+        self._restore_idle_badge()
 
     def toggle_tts(self) -> None:
         new_state = not self.tts.enabled
         self.tts.set_enabled(new_state)
-        self.tts_btn.configure(text="🔊 播报: 开" if new_state else "🔇 播报: 关")
+        self.tts_btn.configure(
+            text="🔊 播报: 开" if new_state else "🔇 播报: 关",
+            fg_color="#1d4ed8" if new_state else "#334155",
+            hover_color="#1e40af" if new_state else "#475569",
+        )
+
+    def _on_voice_preset_changed(self, selected_label: str) -> None:
+        for label, engine, voice_id in VOICE_PRESETS:
+            if label == selected_label:
+                self.tts.interrupt()
+                self.tts.set_engine(engine)
+                self.tts.set_voice(voice_id)
+                self.live_hint.configure(text=f"已切换语音播报：{label}")
+                break
 
     def toggle_topmost(self) -> None:
         self._always_on_top = not self._always_on_top
@@ -348,14 +631,16 @@ class Vic3AssistantApp(ctk.CTk):
         self.topmost_btn.configure(text="📌 置顶: 开" if self._always_on_top else "📌 置顶: 关")
 
     def reset_conversation(self) -> None:
+        self.tts.interrupt()
         threading.Thread(target=self.agy.reset, daemon=True).start()
         self.clear_screenshot()
-        self._append_system("已开启新的 Helium 对话上下文。")
+        self._append_system("已重置 Helium 内存上下文（本地存档记录保留）。")
 
     def _submit_text_entry(self) -> None:
         text = self.entry.get().strip()
         if not text or self._busy:
             return
+        self.tts.interrupt()
         self.entry.delete(0, "end")
         self._send_to_helium(text)
 
@@ -367,6 +652,7 @@ class Vic3AssistantApp(ctk.CTk):
             return
 
         self._busy = True
+        self.tts.interrupt()
         shot_to_send = self._pending_screenshot
         self._pending_screenshot = None
         self.shot_frame.grid_remove()
@@ -383,7 +669,7 @@ class Vic3AssistantApp(ctk.CTk):
             def _on_delta(delta: str) -> None:
                 nonlocal streamed_any
                 streamed_any = True
-                self.after(0, lambda d=delta: self._insert_chat(d))
+                self._enqueue_ui(lambda d=delta: self._insert_chat(d))
 
             try:
                 final_reply = self.agy.ask(
@@ -391,39 +677,53 @@ class Vic3AssistantApp(ctk.CTk):
                     screenshot_path=shot_to_send,
                     on_delta=_on_delta,
                 )
-                self.after(
-                    0,
-                    lambda: self._on_helium_done(final_reply, streamed_any),
+                self._enqueue_ui(
+                    lambda r=final_reply, s=streamed_any, q=question, sp=shot_to_send: self._on_helium_done(
+                        q, r, s, sp
+                    )
                 )
-            except AgyClientError as exc:
-                play_cue("error", self._beep_enabled)
-                self.after(0, lambda e=str(exc): self._on_helium_error(e))
-            except Exception as exc:
-                play_cue("error", self._beep_enabled)
-                self.after(0, lambda e=str(exc): self._on_helium_error(e))
+            except (AgyClientError, Exception) as exc:
+                play_cue("error", self._beep_enabled, volume=self._cue_volume)
+                self._enqueue_ui(lambda e=str(exc): self._on_helium_error(e))
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _on_helium_done(self, reply: str, streamed_any: bool) -> None:
+    def _on_helium_done(
+        self,
+        question: str,
+        reply: str,
+        streamed_any: bool,
+        shot_path: Path | None,
+    ) -> None:
         if not streamed_any:
             self._insert_chat(reply or "（无回复内容）")
         self._insert_chat("\n\n")
         self._busy = False
-        if self.voice.paused:
-            self._set_status_badge("⚪ 语音监听已暂停", "#94a3b8")
-        else:
-            self._set_status_badge("🟢 待机监听中 · 说「开始」或「截图」", "#4ade80")
-        self.live_hint.configure(text="回复完成，随时说「开始」或「截图」。")
+        self._last_qa = (question, reply)
+
+        # Persist to local campaign history for seamless next-launch restore
+        try:
+            self.history.append_turn(
+                question=question,
+                reply=reply,
+                screenshot_path=str(shot_path) if shot_path else None,
+            )
+        except Exception as exc:
+            self.live_hint.configure(text=f"历史保存警告: {exc}")
+
+        self._restore_idle_badge()
+        self.live_hint.configure(text="回复完成，可点「⭐ 存攻略」缓存到本地，或随时继续提问。")
         if reply:
             self.tts.speak(reply)
 
     def _on_helium_error(self, err_msg: str) -> None:
         self._insert_chat(f"⚠ {err_msg}\n\n")
         self._busy = False
-        self._set_status_badge("🟢 待机监听中 · 说「开始」或「截图」", "#4ade80")
-        self.live_hint.configure(text="请求出错，请检查 `agy` 登录状态。")
+        self._restore_idle_badge()
+        self.live_hint.configure(text="请求出错，详情见 logs/agy_raw.log。")
 
     def _on_close(self) -> None:
+        self._closing = True
         self.voice.stop()
         self.hotkeys.stop()
         self.tts.stop()

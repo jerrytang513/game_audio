@@ -1,129 +1,1384 @@
-"""Unit tests for voice command state machine and Antigravity stream-json client."""
+"""Comprehensive QA test suite for Victoria 3 Real-Time Voice Assistant.
+
+Covers:
+1. Real Antigravity CLI (`agy` 1.5+) nested & flat NDJSON protocol simulation,
+   missingTail completion, historical error-leak guard, usage/conversation_id
+   extraction, 6-turn/2-screenshot anti-bloat auto-reset, cross-restart history
+   injection, deep_keywords one-shot bypass, `--add-dir`, and rolling raw logs.
+2. Soft sine/harmonic cue synthesis (zero clipping, zero NaN/Inf, exact zero
+   endpoints), Markdown speech cleaning, multi-engine TTS (`edge`/`sapi`/`auto`)
+   fallback, echo-suppression `on_speaking_changed` ordering, and `interrupt()`.
+3. Local `knowledge/` Markdown folder & `KnowledgeRouter` (all 11 cards <=310
+   chars, Sweden opening precision, zero generic false hits, BOM/CRLF & plain
+   frontmatter-less `.md`, `save_note()` hot-reload & Windows filename safety).
+4. `HistoryStore` multi-campaign persistence, full restart restoration,
+   compact `build_restore_context()` budgeting, and corruption recovery.
+5. Voice command state machine (including manual-record "一开始" regression),
+   TTS echo-mute vs user-pause separation, hotkey normalization, JPEG 1440px
+   Q80 screenshot capture, config parity, and full module/syntax integrity.
+"""
 
 from __future__ import annotations
 
+import ast
 import json
+import math
+import py_compile
+import shutil
 import sys
+import tempfile
+import threading
+import time
+import types
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+
+from PIL import Image
 
 from src.agy_client import (
+    AgyClientError,
     AgyStreamClient,
+    MockAgyClient,
+    _compute_missing_tail,
     build_user_prompt,
+    extract_conversation_id,
     extract_final_response,
     extract_text_delta,
+    extract_usage,
 )
-from src.voice_engine import VoiceCommandStateMachine
+from src.audio_feedback import (
+    AudioCuePlayer,
+    LocalTTS,
+    VoiceSpeaker,
+    clean_text_for_speech,
+    play_cue,
+    synthesize_cue,
+)
+from src.config import APP_ROOT, DEFAULT_CONFIG, load_config, resolve_path
+from src.history_store import HistoryStore
+from src.hotkeys import (
+    GlobalHotkeyManager,
+    format_hotkey_label,
+    is_grave_binding,
+    is_grave_key,
+    normalize_hotkey,
+)
+from src.knowledge_router import KnowledgeRouter, sanitize_filename
+from src.screen_capture import ScreenCapturer
+from src.voice_engine import VoiceCommandStateMachine, VoiceListener
 
 
-class TestVoiceCommandStateMachine(unittest.TestCase):
-    def _make_sm(self) -> VoiceCommandStateMachine:
+# =============================================================================
+# 1. Antigravity CLI (`agy` 1.5+) Protocol & Persistent Client Tests
+# =============================================================================
+
+
+class TestAgyProtocolHelpers(unittest.TestCase):
+    """Unit tests for prompt building and nested/flat NDJSON event helpers."""
+
+    def test_build_user_prompt_first_and_subsequent_turns(self) -> None:
+        p1 = build_user_prompt(
+            question="现在该建什么厂？",
+            screenshot_path=Path("/tmp/vic3_test.jpg"),
+            system_prompt="简短回答。",
+            is_first_turn=True,
+            knowledge_block="[参考知识]\n- 【经济】木铁工具",
+            prev_summary="存档[瑞典1836]｜问:赤字/答:停建",
+        )
+        self.assertIn("[系统设定]", p1)
+        self.assertIn("[上轮简记]", p1)
+        self.assertIn("存档[瑞典1836]", p1)
+        self.assertIn("[参考知识]", p1)
+        self.assertIn("vic3_test.jpg", p1)
+        self.assertIn("玩家提问：现在该建什么厂？", p1)
+
+        p2 = build_user_prompt(
+            question="接下来呢？",
+            screenshot_path=None,
+            system_prompt="简短回答。",
+            is_first_turn=False,
+            knowledge_block=None,
+            prev_summary="不应出现在非首轮",
+        )
+        self.assertNotIn("[系统设定]", p2)
+        self.assertNotIn("[上轮简记]", p2)
+        self.assertNotIn("[参考知识]", p2)
+        self.assertNotIn("[主屏截图]", p2)
+        self.assertEqual(p2, "玩家提问：接下来呢？")
+
+    def test_extract_nested_and_flat_events(self) -> None:
+        init_ev = {"event": "init", "init": {"conversation_id": "conv-nested-1"}}
+        self.assertEqual(extract_conversation_id(init_ev), "conv-nested-1")
+        self.assertIsNone(extract_text_delta(init_ev))
+
+        # Real agy 1.5+ nested step_update with text_delta and usage
+        su_active = {
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "state": "ACTIVE",
+                "text_delta": "先建铁矿",
+                "usage": {"input_tokens": 1100, "output_tokens": 20},
+            },
+        }
+        self.assertEqual(extract_text_delta(su_active), "先建铁矿")
+        self.assertEqual(extract_usage(su_active), {"input_tokens": 1100, "output_tokens": 20})
+
+        # Non-response step types must be ignored
+        for ignored_type in ("tool", "tool_call", "tool_result", "thinking", "thought", "checkpoint", "user_input"):
+            ev_noise = {
+                "event": "step_update",
+                "step_update": {
+                    "step_type": ignored_type,
+                    "state": "ACTIVE",
+                    "text_delta": "SHOULD_IGNORE",
+                    "text": "SHOULD_IGNORE",
+                },
+            }
+            self.assertIsNone(extract_text_delta(ev_noise), f"Failed to filter step_type={ignored_type}")
+
+        # DONE snapshot dedup & missing tail
+        su_done = {
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "state": "DONE",
+                "text": "先建铁矿和工具厂。",
+            },
+        }
+        self.assertEqual(extract_text_delta(su_done, streamed_so_far=""), "先建铁矿和工具厂。")
+        self.assertEqual(extract_text_delta(su_done, streamed_so_far="先建铁矿"), "和工具厂。")
+        self.assertIsNone(extract_text_delta(su_done, streamed_so_far="先建铁矿和工具厂。"))
+
+        # Legacy nested `step.agent_response` and flat top-level delta compatibility
+        legacy_ev = {
+            "event": "step_update",
+            "step": {"agent_response": {"text_delta": "旧版格式"}},
+            "usage": {"input_tokens": 200, "output_tokens": 10},
+        }
+        self.assertEqual(extract_text_delta(legacy_ev), "旧版格式")
+        self.assertEqual(extract_usage(legacy_ev), {"input_tokens": 200, "output_tokens": 10})
+        self.assertEqual(
+            extract_text_delta({"event": "step_update", "text_delta": "平铺增量"}),
+            "平铺增量",
+        )
+
+    def test_extract_final_response_and_error_leak_guard(self) -> None:
+        # Nested stream-json result with SUCCESS
+        nested_ok = {
+            "event": "result",
+            "result": {
+                "status": "SUCCESS",
+                "response": "按F3建工具厂。",
+                "error": "",
+                "conversation_id": "conv-res-9",
+                "usage": {"input_tokens": 1500, "output_tokens": 35},
+            },
+        }
+        self.assertEqual(extract_final_response(nested_ok), ("按F3建工具厂。", None))
+        self.assertEqual(extract_usage(nested_ok), {"input_tokens": 1500, "output_tokens": 35})
+        self.assertEqual(extract_conversation_id(nested_ok), "conv-res-9")
+
+        # Flat json envelope (agy -p --output-format json)
+        flat_ok = {"status": "SUCCESS", "response": "深度战略建议。", "usage": {"input_tokens": 900}}
+        self.assertEqual(extract_final_response(flat_ok), ("深度战略建议。", None))
+        self.assertEqual(extract_final_response({"status": "ok", "response": "ok格式"}), ("ok格式", None))
+
+        # Historical error leak (agy v1.5.10): error present, but valid response OR accumulated text exists
+        leaked_with_response = {
+            "event": "result",
+            "result": {
+                "status": "ERROR",
+                "response": "有效回复不被误杀。",
+                "error": "previous turn tool error",
+            },
+        }
+        self.assertEqual(extract_final_response(leaked_with_response), ("有效回复不被误杀。", None))
+
+        leaked_with_accumulated = {
+            "event": "result",
+            "result": {"status": "FAILED", "response": "", "error": "stale error"},
+        }
+        self.assertEqual(
+            extract_final_response(leaked_with_accumulated, accumulated_text="流式已收到内容"),
+            ("流式已收到内容", None),
+        )
+
+        # Genuine error with empty response & empty accumulated text MUST report error
+        real_err = {
+            "event": "result",
+            "result": {"status": "ERROR", "response": "", "error": {"message": "quota exceeded"}},
+        }
+        self.assertEqual(extract_final_response(real_err), ("", "quota exceeded"))
+
+        status_only_err = {"event": "result", "result": {"status": "INTERRUPTED", "response": ""}}
+        text, err = extract_final_response(status_only_err)
+        self.assertEqual(text, "")
+        self.assertIn("INTERRUPTED", err or "")
+
+    def test_compute_missing_tail_edge_cases(self) -> None:
+        self.assertEqual(_compute_missing_tail("", "短回复"), "短回复")
+        self.assertEqual(_compute_missing_tail("先建", "先建工具厂。"), "工具厂。")
+        self.assertEqual(_compute_missing_tail("先建工具厂。", "先建工具厂。"), "")
+        self.assertEqual(_compute_missing_tail("先建\r\n工具厂", "先建\n工具厂。"), "。")
+        self.assertEqual(_compute_missing_tail("   ", "短回复"), "短回复")
+        # Non-overlapping post-tool text gets newline separator
+        self.assertEqual(_compute_missing_tail("正在查看截图", "建议扩铁矿。"), "\n建议扩铁矿。")
+
+
+class TestAgyStreamClientIntegration(unittest.TestCase):
+    """End-to-end subprocess simulations for `AgyStreamClient` and `MockAgyClient`."""
+
+    def _base_cfg(self, tmp_dir: Path, **overrides: object) -> dict:
+        cfg: dict = {
+            "executable": sys.executable,
+            "model": "gemini-helium",
+            "effort": "low",
+            "deep_effort": "medium",
+            "deep_keywords": ["深度规划", "长期规划", "复盘"],
+            "mode": "auto",
+            "turn_timeout_seconds": 10,
+            "max_turns_per_session": 6,
+            "max_screenshots_per_session": 2,
+            "prewarm_after_reset": False,
+            "knowledge_path": str(resolve_path("knowledge")),
+            "knowledge_dir": str(resolve_path("knowledge")),
+            "raw_log_path": str(tmp_dir / "logs" / "agy_raw.log"),
+            "system_prompt": "简短回答。",
+        }
+        cfg.update(overrides)
+        return cfg
+
+    def test_nested_stream_missing_tail_bom_usage_and_raw_log(self) -> None:
+        fake_script = (
+            "import json, sys\n"
+            "print('\\ufeff' + json.dumps({'event': 'init', 'init': {'conversation_id': 'conv-v15'}}, ensure_ascii=False), flush=True)\n"
+            "print('startup diagnostic info', file=sys.stderr, flush=True)\n"
+            "for line in sys.stdin:\n"
+            "    _msg = json.loads(line)\n"
+            "    print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'thinking', 'state': 'ACTIVE', 'text_delta': '隐藏思考'}}, ensure_ascii=False), flush=True)\n"
+            "    print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'state': 'ACTIVE', 'text_delta': '先在斯韦阿兰'}}, ensure_ascii=False), flush=True)\n"
+            "    print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'state': 'ACTIVE', 'text_delta': '建铁矿'}}, ensure_ascii=False), flush=True)\n"
+            "    print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'state': 'DONE', 'text': '先在斯韦阿兰建铁矿'}}, ensure_ascii=False), flush=True)\n"
+            "    print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'conversation_id': 'conv-v15', 'usage': {'input_tokens': 812, 'output_tokens': 24}, 'response': '先在斯韦阿兰建铁矿和工具厂。', 'error': ''}}, ensure_ascii=False), flush=True)\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            raw_log = tmp_dir / "logs" / "agy_raw.log"
+            cfg = self._base_cfg(tmp_dir, raw_log_path=str(raw_log), raw_log_max_bytes=4096)
+            client = AgyStreamClient(cfg, screenshots_dir=tmp_dir / "shots")
+            self.addCleanup(client.close)
+
+            # Verify --add-dir includes both screenshots_dir and knowledge_dir
+            with patch.object(client, "_resolve_executable", return_value="agy"):
+                cmd = client._build_command()
+                deep_cmd = client._build_deep_command("test")
+            self.assertIn(str((tmp_dir / "shots").resolve()), cmd)
+            self.assertIn(str(resolve_path("knowledge").resolve()), cmd)
+            self.assertIn(str(resolve_path("knowledge").resolve()), deep_cmd)
+
+            deltas: list[str] = []
+            with patch.object(client, "_build_command", return_value=[sys.executable, "-u", "-c", fake_script]):
+                reply = client.ask("一开始选瑞典有哪些好的套路", on_delta=deltas.append)
+
+            self.assertEqual(reply, "先在斯韦阿兰建铁矿和工具厂。")
+            # Deltas must include the streamed parts + auto-filled missing tail, with NO duplication or thinking leak
+            self.assertEqual(deltas, ["先在斯韦阿兰", "建铁矿", "和工具厂。"])
+            self.assertEqual("".join(deltas), reply)
+            self.assertEqual(client.conversation_id, "conv-v15")
+            self.assertEqual(client.last_usage, {"input_tokens": 812, "output_tokens": 24})
+
+            # Raw log must capture stdout & stderr
+            self.assertTrue(raw_log.exists())
+            log_text = raw_log.read_text(encoding="utf-8")
+            self.assertIn("conv-v15", log_text)
+            self.assertIn("startup diagnostic info", log_text)
+
+            # Verify rolling truncation cap works cleanly
+            small_log = tmp_dir / "logs" / "tiny.log"
+            client.raw_log_path = small_log
+            client.raw_log_max_bytes = 256
+            for i in range(40):
+                client._append_raw_log("stdout", f"line-{i}-" + ("x" * 20))
+            self.assertLessEqual(small_log.stat().st_size, 256)
+
+    def test_short_reply_without_deltas_done_and_result_only(self) -> None:
+        fake_script = (
+            "import json, sys\n"
+            "print(json.dumps({'event': 'init', 'init': {'conversation_id': 'conv-short'}}), flush=True)\n"
+            "idx = 0\n"
+            "for _line in sys.stdin:\n"
+            "    idx += 1\n"
+            "    if idx == 1:\n"
+            "        # Case 1: DONE snapshot + matching result (no ACTIVE delta)\n"
+            "        print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'state': 'DONE', 'text': '按F3建铁矿'}}, ensure_ascii=False), flush=True)\n"
+            "        print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': '按F3建铁矿'}}, ensure_ascii=False), flush=True)\n"
+            "    else:\n"
+            "        # Case 2: No step_update at all, only result.result.response\n"
+            "        print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': '按Ctrl+B停建'}}, ensure_ascii=False), flush=True)\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            client = AgyStreamClient(self._base_cfg(tmp_dir), screenshots_dir=tmp_dir / "shots")
+            self.addCleanup(client.close)
+
+            with patch.object(client, "_build_command", return_value=[sys.executable, "-u", "-c", fake_script]):
+                d1: list[str] = []
+                r1 = client.ask("你好", on_delta=d1.append)
+                self.assertEqual(r1, "按F3建铁矿")
+                self.assertEqual(d1, ["按F3建铁矿"])
+
+                d2: list[str] = []
+                r2 = client.ask("怎么停建", on_delta=d2.append)
+                self.assertEqual(r2, "按Ctrl+B停建")
+                self.assertEqual(d2, ["按Ctrl+B停建"])
+
+    def test_historical_error_leak_does_not_kill_turn_and_empty_result_raises(self) -> None:
+        fake_script = (
+            "import json, sys\n"
+            "for line in sys.stdin:\n"
+            "    content = json.loads(line)['message']['content']\n"
+            "    if '触发空回复' in content:\n"
+            "        print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': ''}}), flush=True)\n"
+            "    elif '检查首轮设定' in content:\n"
+            "        has_sp = '[系统设定]' in content\n"
+            "        has_prev = '存档[瑞典1836]' in content\n"
+            "        print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': f'sp={has_sp};prev={has_prev}'}}), flush=True)\n"
+            "    else:\n"
+            "        # Simulate agy v1.5.10 leaked historical error with valid reply\n"
+            "        print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'state': 'ACTIVE', 'text_delta': '稳住财政先降税'}}, ensure_ascii=False), flush=True)\n"
+            "        print(json.dumps({'event': 'result', 'result': {'status': 'ERROR', 'error': 'leaked prior tool error', 'response': '稳住财政先降税。'}}, ensure_ascii=False), flush=True)\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            logs: list[str] = []
+            client = AgyStreamClient(
+                self._base_cfg(tmp_dir),
+                screenshots_dir=tmp_dir / "shots",
+                on_log=logs.append,
+            )
+            self.addCleanup(client.close)
+            client.set_initial_history_context("存档[瑞典1836]｜问:开局/答:建铁矿")
+
+            with patch.object(client, "_build_command", return_value=[sys.executable, "-u", "-c", fake_script]):
+                # Turn 1 empty result raises diagnostic error and closes proc so Turn 1 context isn't lost
+                with self.assertRaises(AgyClientError) as ctx:
+                    client.ask("触发空回复")
+                self.assertIn("logs/agy_raw.log", str(ctx.exception))
+                self.assertIn("原始 result", str(ctx.exception))
+
+                # Retry still gets [系统设定] and restored history context!
+                r_retry = client.ask("检查首轮设定")
+                self.assertEqual(r_retry, "sp=True;prev=True")
+
+                # Turn with leaked historical error succeeds and logs a warning
+                deltas: list[str] = []
+                r_leaked = client.ask("财政赤字怎么办", on_delta=deltas.append)
+                self.assertEqual(r_leaked, "稳住财政先降税。")
+                self.assertEqual("".join(deltas), "稳住财政先降税。")
+                self.assertTrue(any("[agy warn]" in m for m in logs))
+
+    def test_six_turns_and_two_screenshots_auto_reset_with_restore_context(self) -> None:
+        fake_script = (
+            "import json, os, sys\n"
+            "pid = os.getpid()\n"
+            "for line in sys.stdin:\n"
+            "    content = json.loads(line)['message']['content']\n"
+            "    has_sp = '[系统设定]' in content\n"
+            "    has_kb = '[参考知识]' in content\n"
+            "    has_prev = '[上轮简记]' in content\n"
+            "    has_restore = '存档[瑞典1836]' in content\n"
+            "    print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'usage': {'input_tokens': 400}, "
+            "'response': f'pid={pid};sp={has_sp};kb={has_kb};prev={has_prev};restore={has_restore}'}}), flush=True)\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cfg = self._base_cfg(
+                tmp_dir,
+                max_turns_per_session=6,
+                max_screenshots_per_session=2,
+                prewarm_after_reset=False,
+            )
+            client = AgyStreamClient(cfg, screenshots_dir=tmp_dir / "shots")
+            self.addCleanup(client.close)
+            client.set_initial_history_context("存档[瑞典1836]｜问:瑞典开局/答:斯韦阿兰建铁矿")
+
+            with patch.object(client, "_build_command", return_value=[sys.executable, "-u", "-c", fake_script]):
+                # Turn 1: injects initial restore context + Sweden card
+                r1 = client.ask("瑞典开局建什么")
+                self.assertIn("sp=True;kb=True;prev=True;restore=True", r1)
+                pid1 = r1.split(";")[0]
+
+                # Turns 2..6: same process, Sweden card deduped (kb=False), no [系统设定]
+                for i in range(2, 7):
+                    ri = client.ask(f"瑞典开局第{i}问")
+                    self.assertIn(pid1, ri)
+                    self.assertIn("sp=False;kb=False;prev=False", ri)
+
+                # Wait briefly for background recycle after turn 6
+                deadline = time.monotonic() + 2.0
+                while client._proc is not None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+
+                # Turn 7: brand-new process, carries zero-cost prev_summary & re-injects Sweden card
+                r7 = client.ask("瑞典开局下一步")
+                pid2 = r7.split(";")[0]
+                self.assertNotEqual(pid1, pid2)
+                self.assertIn("sp=True;kb=True;prev=True;restore=False", r7)
+
+                # Screenshot threshold test (2 screenshots trigger recycle even with <6 turns)
+                shot1 = tmp_dir / "shots" / "s1.jpg"
+                shot2 = tmp_dir / "shots" / "s2.jpg"
+                shot1.parent.mkdir(parents=True, exist_ok=True)
+                shot1.write_bytes(b"jpg1")
+                shot2.write_bytes(b"jpg2")
+
+                r8 = client.ask("看下这图", screenshot_path=shot1)
+                self.assertIn(pid2, r8)
+                r9 = client.ask("再看下这图", screenshot_path=shot2)
+                self.assertIn(pid2, r9)
+
+                deadline = time.monotonic() + 2.0
+                while client._proc is not None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+
+                r10 = client.ask("重置后测试")
+                pid3 = r10.split(";")[0]
+                self.assertNotEqual(pid2, pid3)
+                self.assertIn("sp=True", r10)
+
+    def test_deep_keyword_oneshot_bypass_and_windows_ps1_skip(self) -> None:
+        fake_oneshot = (
+            "import json\n"
+            "print('diagnostic banner before json')\n"
+            "print(json.dumps({'status': 'SUCCESS', 'usage': {'input_tokens': 950}, 'response': '深度战略回复'}, ensure_ascii=False))\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            raw_log = tmp_dir / "logs" / "agy_raw.log"
+            cfg = self._base_cfg(tmp_dir, raw_log_path=str(raw_log))
+            client = AgyStreamClient(cfg, screenshots_dir=tmp_dir / "shots")
+            self.addCleanup(client.close)
+
+            with patch.object(client, "_build_deep_command", return_value=[sys.executable, "-c", fake_oneshot]):
+                deltas: list[str] = []
+                reply = client.ask("帮我做个瑞典长期深度规划", on_delta=deltas.append)
+
+            self.assertEqual(reply, "深度战略回复")
+            self.assertEqual(deltas, ["深度战略回复"])
+            self.assertEqual(client.last_usage, {"input_tokens": 950})
+            self.assertIsNone(client._proc)
+            self.assertIn("deep-stdout", raw_log.read_text(encoding="utf-8"))
+
+            # Windows executable resolution must skip .ps1 and prefer .exe/.cmd
+            fake_bin = tmp_dir / "bin"
+            fake_bin.mkdir()
+            ps1_path = fake_bin / "agy.ps1"
+            cmd_path = fake_bin / "agy.cmd"
+            ps1_path.write_text("# ps1", encoding="utf-8")
+            cmd_path.write_text("@echo off", encoding="utf-8")
+
+            client_win = AgyStreamClient(self._base_cfg(tmp_dir, executable="agy"), screenshots_dir=tmp_dir / "shots")
+            with patch("src.agy_client.sys.platform", "win32"), patch(
+                "src.agy_client.shutil.which",
+                side_effect=lambda name: str(ps1_path) if name == "agy" else None,
+            ):
+                resolved = client_win._resolve_executable()
+            self.assertEqual(resolved, str(cmd_path))
+
+    def test_mock_agy_client_contract(self) -> None:
+        router = KnowledgeRouter(resolve_path("knowledge"))
+        mock_client = MockAgyClient(router=router)
+        self.assertIs(mock_client.router, router)
+        mock_client.set_initial_history_context("存档[瑞典1836]｜问:a/答:b")
+        deltas: list[str] = []
+        with patch("src.agy_client.time.sleep", return_value=None):
+            reply = mock_client.ask("怎么造铁矿", on_delta=deltas.append)
+        self.assertEqual("".join(deltas), reply)
+        self.assertIn("怎么造铁矿", reply)
+        mock_client.reset()
+        mock_client.close()
+
+
+# =============================================================================
+# 2. Gentle Cue Synthesis & Multi-Engine Chinese TTS Tests
+# =============================================================================
+
+
+class TestAudioFeedbackAndTTS(unittest.TestCase):
+    """Tests for click-free sine cues, Markdown cleaning, TTS fallbacks, and echo guard."""
+
+    def test_synthesize_cue_waveforms_no_clipping_no_nan_zero_endpoints(self) -> None:
+        expected_ms = {"start": 140, "stop": 140, "screenshot": 75, "error": 205}
+        sr = 22050
+        vol = 0.18
+
+        for kind, ms in expected_ms.items():
+            wave = synthesize_cue(kind, sample_rate=sr, volume=vol)
+            self.assertGreater(len(wave), 100, f"Cue {kind} unexpectedly short")
+            expected_len = int(round(ms / 1000.0 * sr))
+            self.assertAlmostEqual(len(wave), expected_len, delta=5, msg=f"Duration mismatch for {kind}")
+
+            # Exact zero start/end eliminates speaker clicks/pops
+            self.assertEqual(float(wave[0]), 0.0, f"{kind} first sample must be 0.0")
+            self.assertEqual(float(wave[-1]), 0.0, f"{kind} last sample must be 0.0")
+
+            # No NaN/Inf, no clipping, peak strictly <= vol, non-silent body
+            peak = 0.0
+            for s in wave:
+                fv = float(s)
+                self.assertTrue(math.isfinite(fv), f"{kind} contains non-finite sample")
+                av = abs(fv)
+                if av > peak:
+                    peak = av
+            self.assertGreater(peak, 0.05, f"{kind} peak too quiet/silent")
+            self.assertLessEqual(peak, vol + 1e-4, f"{kind} exceeded target volume")
+            self.assertLessEqual(peak, 1.0, f"{kind} clipped above 1.0")
+
+        # Edge cases: zero/NaN volume and unknown cue kind
+        zero_wave = synthesize_cue("start", sample_rate=sr, volume=0.0)
+        self.assertTrue(all(float(s) == 0.0 for s in zero_wave))
+        nan_wave = synthesize_cue("start", sample_rate=sr, volume=float("nan"))
+        self.assertTrue(all(float(s) == 0.0 for s in nan_wave))
+        self.assertEqual(len(synthesize_cue("nonexistent", sample_rate=sr, volume=vol)), 0)
+
+    def test_play_cue_silent_degradation_and_wrapper(self) -> None:
+        # Must never raise or call winsound.Beep even without sounddevice
+        play_cue("start", enabled=False)
+        play_cue("unknown_kind", enabled=True)
+        with patch("src.audio_feedback._play_waveform_sounddevice", return_value=False) as mock_play:
+            player = AudioCuePlayer(enabled=True, volume=0.2)
+            player.play("stop")
+            time.sleep(0.05)
+            mock_play.assert_called_once()
+            player.set_enabled(False)
+            player.set_volume(0.12)
+            self.assertFalse(player.enabled)
+            self.assertAlmostEqual(player.volume, 0.12)
+
+    def test_clean_text_for_speech_markdown_and_english_parentheses(self) -> None:
+        raw = (
+            "### 瑞典开局建议\n"
+            "- 点 **F3 建筑**（Construction Sectors）先造 `铁矿`（Iron Mine）[1]\n"
+            "- 关注生活水平(SoL / Standard of Living)，版本（1.9+）按 (Alt+1) 生产透镜\n"
+            "详见 [维基攻略](https://vic3.paradoxwikis.com/Sweden) https://example.com"
+        )
+        cleaned = clean_text_for_speech(raw)
+        for forbidden in ("###", "**", "`", "[1]", "http", "Construction Sectors", "Iron Mine", "SoL"):
+            self.assertNotIn(forbidden, cleaned)
+        self.assertIn("瑞典开局建议", cleaned)
+        self.assertIn("F3 建筑", cleaned)
+        self.assertIn("铁矿", cleaned)
+        self.assertIn("1.9+", cleaned)
+        self.assertIn("Alt+1", cleaned)
+        self.assertIn("维基攻略", cleaned)
+
+    def test_voice_speaker_edge_order_and_sapi_mode(self) -> None:
+        self.assertIs(LocalTTS, VoiceSpeaker)
+
+        # 1. Edge mode: on_speaking_changed(True) must fire ONLY after synthesis, right before playback
+        timeline: list[str] = []
+        speaker = VoiceSpeaker(
+            enabled=True,
+            engine="edge",
+            voice="zh-CN-YunxiNeural",
+            on_speaking_changed=lambda s: timeline.append(f"speaking:{s}"),
+        )
+        self.addCleanup(speaker.stop)
+
+        def fake_synth(text: str, _cancel: threading.Event) -> bytes:
+            timeline.append(f"synth:{text}")
+            return b"FAKE_MP3"
+
+        def fake_play(_mp3: bytes, _cancel: threading.Event) -> None:
+            timeline.append("play")
+
+        with patch.object(speaker, "_synthesize_edge_audio", side_effect=fake_synth), patch.object(
+            speaker, "_play_mp3_bytes", side_effect=fake_play
+        ):
+            speaker.speak("**先建铁矿**（Iron Mine）")
+            self.assertTrue(speaker.wait_until_idle(timeout=3.0))
+
+        self.assertEqual(timeline, ["synth:先建铁矿", "speaking:True", "play", "speaking:False"])
+        self.assertEqual(speaker.active_engine, "edge")
+        self.assertFalse(speaker.is_speaking)
+
+        # 2. Pure SAPI mode
+        sapi_events: list[bool] = []
+        fake_engine = MagicMock()
+        sapi_speaker = VoiceSpeaker(
+            enabled=True,
+            engine="sapi",
+            on_speaking_changed=sapi_events.append,
+        )
+        self.addCleanup(sapi_speaker.stop)
+
+        with patch.object(sapi_speaker, "_init_sapi_engine", return_value=fake_engine):
+            sapi_speaker.speak("按 `F2` 调税率")
+            self.assertTrue(sapi_speaker.wait_until_idle(timeout=3.0))
+
+        fake_engine.say.assert_called_once_with("按 F2 调税率")
+        fake_engine.runAndWait.assert_called_once()
+        self.assertEqual(sapi_events, [True, False])
+        self.assertEqual(sapi_speaker.active_engine, "sapi")
+
+    def test_voice_speaker_auto_fallback_from_edge_to_sapi(self) -> None:
+        # Case A: edge-tts ImportError -> fallback to SAPI
+        events_a: list[bool] = []
+        statuses_a: list[str] = []
+        fake_engine_a = MagicMock()
+        sp_a = VoiceSpeaker(
+            enabled=True,
+            engine="auto",
+            on_speaking_changed=events_a.append,
+            on_status=statuses_a.append,
+        )
+        self.addCleanup(sp_a.stop)
+
+        with patch.object(sp_a, "_synthesize_edge_audio", side_effect=ImportError("no edge_tts")), patch.object(
+            sp_a, "_init_sapi_engine", return_value=fake_engine_a
+        ):
+            sp_a.speak("测试缺包降级")
+            self.assertTrue(sp_a.wait_until_idle(timeout=3.0))
+
+        fake_engine_a.say.assert_called_once_with("测试缺包降级")
+        self.assertEqual(events_a, [True, False])
+        self.assertEqual(sp_a.active_engine, "sapi")
+        self.assertTrue(any("SAPI" in s for s in statuses_a))
+
+        # Case B: edge-tts network timeout -> fallback to SAPI
+        events_b: list[bool] = []
+        fake_engine_b = MagicMock()
+        sp_b = VoiceSpeaker(
+            enabled=True,
+            engine="auto",
+            on_speaking_changed=events_b.append,
+        )
+        self.addCleanup(sp_b.stop)
+
+        with patch.object(sp_b, "_synthesize_edge_audio", side_effect=TimeoutError("network down")), patch.object(
+            sp_b, "_init_sapi_engine", return_value=fake_engine_b
+        ):
+            sp_b.speak("测试断网降级")
+            self.assertTrue(sp_b.wait_until_idle(timeout=3.0))
+
+        fake_engine_b.say.assert_called_once_with("测试断网降级")
+        self.assertEqual(events_b, [True, False])
+        self.assertEqual(sp_b.active_engine, "sapi")
+
+    def test_voice_speaker_interrupt_during_playback_and_during_synthesis(self) -> None:
+        # 1. Interrupt during active playback cuts playback immediately & guarantees False callback
+        events: list[bool] = []
+        playback_started = threading.Event()
+        playback_cancelled = threading.Event()
+
+        sp = VoiceSpeaker(
+            enabled=True,
+            engine="edge",
+            on_speaking_changed=events.append,
+        )
+        self.addCleanup(sp.stop)
+
+        def slow_play(_mp3: bytes, cancel_event: threading.Event) -> None:
+            playback_started.set()
+            if cancel_event.wait(timeout=3.0):
+                playback_cancelled.set()
+
+        with patch.object(sp, "_synthesize_edge_audio", return_value=b"MP3"), patch.object(
+            sp, "_play_mp3_bytes", side_effect=slow_play
+        ):
+            sp.speak("一段很长的策略说明")
+            self.assertTrue(playback_started.wait(timeout=2.0))
+            self.assertTrue(sp.is_speaking)
+
+            t0 = time.monotonic()
+            sp.interrupt()
+            self.assertTrue(sp.wait_until_idle(timeout=2.0))
+            elapsed = time.monotonic() - t0
+
+        self.assertTrue(playback_cancelled.is_set())
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(events, [True, False])
+        self.assertFalse(sp.is_speaking)
+
+        # 2. Interrupt during Edge synthesis under auto mode MUST NOT trigger SAPI fallback or speaking=True
+        events2: list[bool] = []
+        synth_entered = threading.Event()
+        sapi_mock = MagicMock()
+        sp2 = VoiceSpeaker(
+            enabled=True,
+            engine="auto",
+            on_speaking_changed=events2.append,
+        )
+        self.addCleanup(sp2.stop)
+
+        def slow_synth(_text: str, cancel_event: threading.Event) -> bytes:
+            synth_entered.set()
+            cancel_event.wait(timeout=3.0)
+            return b""
+
+        with patch.object(sp2, "_synthesize_edge_audio", side_effect=slow_synth), patch.object(
+            sp2, "_init_sapi_engine", return_value=sapi_mock
+        ):
+            sp2.speak("网络合成中被打断")
+            self.assertTrue(synth_entered.wait(timeout=2.0))
+            sp2.interrupt()
+            self.assertTrue(sp2.wait_until_idle(timeout=2.0))
+
+        self.assertEqual(events2, [])
+        sapi_mock.assert_not_called()
+
+        # 3. Playback exception still guarantees on_speaking_changed(False)
+        events3: list[bool] = []
+        sp3 = VoiceSpeaker(enabled=True, engine="edge", on_speaking_changed=events3.append)
+        self.addCleanup(sp3.stop)
+        with patch.object(sp3, "_synthesize_edge_audio", return_value=b"MP3"), patch.object(
+            sp3, "_play_mp3_bytes", side_effect=RuntimeError("audio device lost")
+        ):
+            sp3.speak("异常恢复测试")
+            self.assertTrue(sp3.wait_until_idle(timeout=2.0))
+        self.assertEqual(events3, [True, False])
+        self.assertFalse(sp3.is_speaking)
+
+
+# =============================================================================
+# 3. Local `knowledge/` Folder & `KnowledgeRouter` Tests
+# =============================================================================
+
+
+class TestKnowledgeFolderAndRouter(unittest.TestCase):
+    """Tests for built-in 11 Markdown cards, user notes, save_note(), and dedup."""
+
+    def setUp(self) -> None:
+        self.router = KnowledgeRouter(resolve_path("knowledge"))
+
+    def test_builtin_eleven_cards_length_and_readme_ignored(self) -> None:
+        self.assertEqual(len(self.router.cards), 11)
+        ids = {c["id"] for c in self.router.cards}
+        self.assertIn("country_sweden", ids)
+        self.assertIn("country_popular_starts", ids)
+        # README.md inside knowledge/saved/ must never be loaded as a card
+        for card in self.router.cards:
+            self.assertNotIn("readme", str(card.get("source_path", "")).lower())
+            self.assertLessEqual(
+                len(card["content"]),
+                310,
+                f"Card {card['id']} exceeds 310 chars ({len(card['content'])})",
+            )
+        # Any two built-in cards must fit inside max_total_chars (660)
+        sorted_lens = sorted((len(c["content"]) for c in self.router.cards), reverse=True)
+        self.assertLessEqual(sorted_lens[0] + sorted_lens[1], self.router.max_total_chars)
+
+    def test_sweden_opening_precision_and_no_generic_false_triggers(self) -> None:
+        sweden_hits = self.router.select("一开始选瑞典有哪些好的套路")
+        self.assertGreaterEqual(len(sweden_hits), 1)
+        self.assertEqual(sweden_hits[0]["id"], "country_sweden")
+        self.assertIn("斯韦阿兰", sweden_hits[0]["content"])
+
+        popular_hits = self.router.select("普鲁士和大清开局怎么玩")
+        self.assertTrue(any(c["id"] == "country_popular_starts" for c in popular_hits))
+
+        # Generic filler questions MUST return empty list (zero token waste)
+        for generic_q in ("为什么会这样怎么办啊", "你好呀", "请问一下可以吗", "谢谢帮我看看"):
+            self.assertEqual(self.router.select(generic_q), [], f"False trigger on {generic_q!r}")
+
+    def test_top2_scoring_and_session_dedup(self) -> None:
+        cards = self.router.select("建筑部门一直亏钱，税收浪费怎么办")
+        ids = [c["id"] for c in cards]
+        self.assertEqual(len(ids), 2)
+        self.assertTrue(set(ids).issubset({"economy_construction", "tax_budget", "troubleshooting"}))
+
+        remaining = self.router.select("建筑部门一直亏钱，税收浪费怎么办", exclude_ids=set(ids))
+        for card in remaining:
+            self.assertNotIn(card["id"], ids)
+
+    def test_plain_user_markdown_bom_crlf_and_save_note_hot_reload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kb_dir = Path(tmp) / "knowledge"
+            shutil.copytree(resolve_path("knowledge"), kb_dir)
+
+            # Drop a frontmatter-less user .md note with Windows UTF-8 BOM + CRLF
+            plain_note = kb_dir / "saved" / "奥地利双元帝国.md"
+            plain_note.write_bytes(
+                "\ufeff# 奥地利双元帝国心得\r\n开局优先压制普鲁士，拉拢俄国，解决匈牙利民族矛盾。\r\n".encode(
+                    "utf-8"
+                )
+            )
+            # Case-insensitive README.MD must be ignored
+            (kb_dir / "saved" / "README.MD").write_text("should be ignored", encoding="utf-8")
+
+            router = KnowledgeRouter(kb_dir)
+            self.assertEqual(len(router.cards), 12)
+
+            hits = router.select("奥地利怎么处理匈牙利")
+            self.assertTrue(any("奥地利" in c["title"] for c in hits))
+            self.assertEqual(router.select("为什么会这样怎么办啊"), [])
+
+            # save_note() writes under saved/ and immediately hot-reloads for instant hit
+            saved_path = router.save_note(
+                title="巴西咖啡出口路线",
+                keywords=["巴西咖啡", "巴西开局"],
+                content="前期扩咖啡种植园并靠贸易中心出口世界市场，同时尽快废除奴隶制。",
+            )
+            self.assertTrue(saved_path.exists())
+            self.assertEqual(saved_path.parent.resolve(), (kb_dir / "saved").resolve())
+            self.assertEqual(len(router.cards), 13)
+
+            hot_hits = router.select("巴西咖啡怎么玩")
+            self.assertGreaterEqual(len(hot_hits), 1)
+            self.assertEqual(hot_hits[0]["title"], "巴西咖啡出口路线")
+
+            # Windows illegal filename chars, path traversal, and reserved device names
+            for dangerous in ("../evil:path*?", "CON", "NUL.txt", "COM1"):
+                stem = sanitize_filename(dangerous)
+                self.assertNotIn("..", stem)
+                self.assertNotIn("/", stem)
+                self.assertNotIn("\\", stem)
+                self.assertNotIn(":", stem)
+                p = router.save_note(title=dangerous, keywords=["测试"], content="安全路径测试内容")
+                self.assertEqual(p.parent.resolve(), (kb_dir / "saved").resolve())
+
+    def test_legacy_json_compatibility(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            json_file = Path(tmp) / "legacy.json"
+            json_file.write_text(
+                json.dumps(
+                    {
+                        "max_cards_per_turn": 2,
+                        "max_total_chars": 600,
+                        "cards": [
+                            {
+                                "id": "legacy_card",
+                                "title": "旧版JSON卡",
+                                "phrases_2pt": ["旧版测试"],
+                                "keywords_1pt": ["legacy"],
+                                "content": "兼容旧版 JSON 格式。",
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            router = KnowledgeRouter(json_file)
+            hits = router.select("旧版测试怎么用")
+            self.assertEqual([c["id"] for c in hits], ["legacy_card"])
+
+
+# =============================================================================
+# 4. `HistoryStore` Multi-Campaign Persistence & Restart Restore Tests
+# =============================================================================
+
+
+class TestHistoryStore(unittest.TestCase):
+    """Tests for disk persistence, restart recovery, restore summary budgeting, and corruption."""
+
+    def test_full_restart_restore_and_multi_campaign_sessions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            hist_dir = Path(tmp) / "history"
+            store1 = HistoryStore(hist_dir)
+            self.assertEqual(store1.get_active_session(), "default")
+            self.assertEqual(store1.list_sessions(), ["default"])
+
+            # Create a Chinese-named campaign session and record multiple turns (with screenshot & emoji)
+            created = store1.create_session("瑞典1836", switch=True)
+            self.assertEqual(created, "瑞典1836")
+            store1.append_turn(
+                "一开始选瑞典有哪些好的套路",
+                "先在斯韦阿兰建铁矿和工具厂，斯科讷挂道路维护法令。",
+                screenshot_path=str(Path(tmp) / "vic3_001.jpg"),
+            )
+            store1.append_turn(
+                "煤不够怎么办",
+                "建贸易中心从世界市场买煤，等铁路后再扩斯科讷煤矿。",
+            )
+            store1.append_message("system", "🎮 已保存局势")
+
+            # Also create a second campaign and switch back to 瑞典1836
+            store1.create_session("普鲁士统一", switch=True)
+            store1.append_turn("普鲁士先打谁", "先抢石荷并组建关税同盟。")
+            store1.switch_session("瑞典1836")
+
+            # Simulate complete app restart with a fresh HistoryStore instance
+            store2 = HistoryStore(hist_dir)
+            self.assertEqual(store2.get_active_session(), "瑞典1836")
+            self.assertEqual(set(store2.list_sessions()), {"default", "瑞典1836", "普鲁士统一"})
+
+            msgs = store2.load_messages(limit=50)
+            self.assertEqual(len(msgs), 5)
+            self.assertEqual(msgs[0]["role"], "user")
+            self.assertEqual(msgs[0]["text"], "一开始选瑞典有哪些好的套路")
+            self.assertTrue((msgs[0]["screenshot"] or "").endswith("vic3_001.jpg"))
+            self.assertEqual(msgs[1]["role"], "assistant")
+            self.assertEqual(msgs[4]["role"], "system")
+            self.assertIn("🎮", msgs[4]["text"])
+
+            self.assertEqual(
+                store2.get_last_turn(),
+                ("煤不够怎么办", "建贸易中心从世界市场买煤，等铁路后再扩斯科讷煤矿。"),
+            )
+
+            ctx = store2.build_restore_context(max_turns=3, max_chars=240)
+            self.assertIsNotNone(ctx)
+            assert ctx is not None
+            self.assertLessEqual(len(ctx), 240)
+            self.assertTrue(ctx.startswith("存档[瑞典1836]｜"))
+            self.assertIn("瑞典", ctx)
+            self.assertIn("煤不够怎么办", ctx)
+
+            # Switch to 普鲁士统一 after restart and verify isolation
+            store2.switch_session("普鲁士统一")
+            prussia_msgs = store2.load_messages()
+            self.assertEqual(len(prussia_msgs), 2)
+            self.assertIn("普鲁士", prussia_msgs[0]["text"])
+
+            # Clear and delete session
+            store2.clear_session("普鲁士统一")
+            self.assertEqual(store2.load_messages(session="普鲁士统一"), [])
+            new_active = store2.delete_session("普鲁士统一")
+            self.assertNotEqual(new_active, "普鲁士统一")
+
+    def test_restore_context_budget_and_corruption_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            hist_dir = Path(tmp) / "history"
+            store = HistoryStore(hist_dir)
+            store.create_session("大清近代化", switch=True)
+            for i in range(5):
+                store.append_turn(f"第{i}轮超长提问" + "甲" * 120, f"第{i}轮超长回答" + "乙" * 180)
+
+            for max_chars in (240, 120, 60):
+                ctx = store.build_restore_context(max_turns=3, max_chars=max_chars)
+                self.assertIsNotNone(ctx)
+                assert ctx is not None
+                self.assertLessEqual(len(ctx), max_chars)
+
+            # Unsafe Windows session names stay confined inside history_dir
+            for bad_name in ("../escape:test*", "CON", "NUL"):
+                store.create_session(bad_name, switch=True)
+                store.append_turn("问", "答")
+            for p in hist_dir.iterdir():
+                self.assertEqual(p.parent.resolve(), hist_dir.resolve())
+
+            # Corrupt index.json AND inject broken JSONL line -> restart recovers gracefully
+            (hist_dir / "index.json").write_text("{corrupted json", encoding="utf-8")
+            qing_file = hist_dir / "大清近代化.jsonl"
+            with qing_file.open("a", encoding="utf-8") as f:
+                f.write("{broken json line\n")
+
+            recovered = HistoryStore(hist_dir)
+            self.assertIn("大清近代化", recovered.list_sessions())
+            recovered_msgs = recovered.load_messages(session="大清近代化")
+            self.assertEqual(len(recovered_msgs), 10)  # 5 valid turns survived, broken line skipped
+
+
+# =============================================================================
+# 5. Voice State Machine, Echo Guard, Hotkeys, Screenshots & Module Integrity
+# =============================================================================
+
+
+class TestVoiceEngineAndHotkeys(unittest.TestCase):
+    """Tests for hotkey-default (wake_by_voice=False) & voice-wake modes, echo guard, and `/· hotkey."""
+
+    def _make_sm(self, *, wake_by_voice: bool = False) -> VoiceCommandStateMachine:
         return VoiceCommandStateMachine(
             start_keywords=["开始", "开始提问"],
             stop_keywords=["结束", "发送"],
             screenshot_keywords=["截图", "截屏"],
+            wake_by_voice=wake_by_voice,
         )
 
-    def test_separate_utterances_start_question_stop(self) -> None:
-        sm = self._make_sm()
-        # Partial detects "开始" immediately
+    def test_default_hotkey_mode_ignores_idle_speech_and_allows_in_recording_commands(self) -> None:
+        sm = self._make_sm()  # default wake_by_voice=False
+        self.assertFalse(sm.wake_by_voice)
+
+        # Idle speech must NEVER trigger start_record or screenshot (zero false wakes)
+        self.assertEqual(sm.process_partial("开始"), [])
+        self.assertEqual(sm.process_final("开始 帮我看看 瑞典 怎么 玩 结束"), [])
+        self.assertEqual(sm.process_partial("截图"), [])
+        self.assertEqual(sm.process_final("截图"), [])
+        self.assertFalse(sm.recording)
+
+        # Hotkey starts recording -> in-recording screenshot & stop keywords work cleanly
+        self.assertTrue(sm.start_manual_recording())
+        self.assertTrue(sm.recording)
+        self.assertEqual(sm.process_partial("帮我 截图 看看"), [("screenshot", "截图")])
+        # Manual recording MUST NOT strip "一开始" containing "开始"
+        actions = sm.process_final("一 开始 选 瑞典 有 哪些 好的 套路 结束")
+        self.assertEqual(actions, [("stop_record", "一开始选瑞典有哪些好的套路")])
+        self.assertFalse(sm.recording)
+
+        # After stopping, idle speech is ignored again
+        self.assertEqual(sm.process_partial("开始"), [])
+        self.assertEqual(sm.process_final("开始 测试"), [])
+        self.assertFalse(sm.recording)
+
+        # Hotkey start + hotkey stop returns full transcript with trailing partial
+        self.assertTrue(sm.start_manual_recording())
+        sm.process_final("瑞典 怎么")
+        self.assertEqual(sm.stop_manual_recording("解决 缺 煤"), "瑞典怎么解决缺煤")
+        self.assertFalse(sm.recording)
+
+    def test_opt_in_voice_wake_mode_and_manual_kaishi_regression(self) -> None:
+        sm = self._make_sm(wake_by_voice=True)
+        # Separate utterances
         self.assertEqual(sm.process_partial("开始"), [("start_record", "开始")])
         self.assertTrue(sm.recording)
-        # Finalize the "开始" utterance
         self.assertEqual(sm.process_final("开始"), [])
-        self.assertTrue(sm.recording)
-        # User speaks question
         self.assertEqual(sm.process_final("我 现在 财政 赤字 怎么 办"), [])
-        # User says "结束"
-        actions = sm.process_final("结束")
-        self.assertEqual(actions, [("stop_record", "我现在财政赤字怎么办")])
+        self.assertEqual(sm.process_final("结束"), [("stop_record", "我现在财政赤字怎么办")])
         self.assertFalse(sm.recording)
 
-    def test_single_breath_start_question_stop(self) -> None:
-        sm = self._make_sm()
+        # Single breath
         self.assertEqual(sm.process_partial("开始 帮我看看"), [("start_record", "开始")])
-        actions = sm.process_final("开始 帮 我 看看 建筑 部门 怎么 建 结束")
-        self.assertEqual(actions, [("stop_record", "帮我看看建筑部门怎么建")])
-        self.assertFalse(sm.recording)
+        self.assertEqual(
+            sm.process_final("开始 帮 我 看看 建筑 部门 怎么 建 结束"),
+            [("stop_record", "帮我看看建筑部门怎么建")],
+        )
 
-    def test_screenshot_while_idle_and_during_recording(self) -> None:
-        sm = self._make_sm()
+        # Screenshot while idle in voice-wake mode
         self.assertEqual(sm.process_partial("截图"), [("screenshot", "截图")])
         self.assertEqual(sm.process_final("截图"), [])
         self.assertFalse(sm.recording)
 
-        # Screenshot mid-recording
-        sm.start_manual_recording()
-        self.assertEqual(sm.process_partial("帮我 截图 看看 这个 面板"), [("screenshot", "截图")])
-        actions = sm.process_final("帮我 截图 看看 这个 面板 结束")
-        self.assertEqual(actions, [("stop_record", "帮我截图看看这个面板")])
-
-    def test_manual_hotkey_toggle(self) -> None:
-        sm = self._make_sm()
+        # Regression: manual recording even with wake_by_voice=True MUST NOT strip "一开始"
         self.assertTrue(sm.start_manual_recording())
-        sm.process_final("怎么 降低 激进 派")
-        text = sm.stop_manual_recording("数量")
-        self.assertEqual(text, "怎么降低激进派数量")
+        actions = sm.process_final("一 开始 选 瑞典 有 哪些 好的 套路 结束")
+        self.assertEqual(actions, [("stop_record", "一开始选瑞典有哪些好的套路")])
         self.assertFalse(sm.recording)
 
+        # Manual cancel aborts without emitting a question
+        self.assertTrue(sm.start_manual_recording())
+        sm.process_final("说到一半")
+        self.assertTrue(sm.cancel_recording())
+        self.assertFalse(sm.recording)
+        self.assertEqual(sm.stop_manual_recording("尾巴"), "")
 
-class TestAgyClientHelpers(unittest.TestCase):
-    def test_build_user_prompt_with_screenshot_and_system(self) -> None:
-        prompt = build_user_prompt(
-            question="现在该建什么厂？",
-            screenshot_path=Path("/tmp/vic3_test.png"),
-            system_prompt="简短回答。",
-            is_first_turn=True,
+    def test_voice_listener_tts_mute_user_pause_and_manual_override(self) -> None:
+        cancelled: list[bool] = []
+        stopped: list[str] = []
+
+        listener = VoiceListener(
+            voice_cfg={"enabled": True, "tts_cooldown_seconds": 0.08},
+            model_dir=Path("/tmp/unused_vosk"),
+            on_start_record=lambda: None,
+            on_stop_record=stopped.append,
+            on_screenshot=lambda: None,
+            on_partial_text=lambda _t: None,
+            on_level=lambda _v: None,
+            on_status=lambda _s: None,
+            on_cancel_record=lambda: cancelled.append(True),
         )
-        self.assertIn("[系统设定]", prompt)
-        self.assertIn("简短回答。", prompt)
-        self.assertIn("vic3_test.png", prompt)
-        self.assertIn("现在该建什么厂？", prompt)
+        # Default voice mode is hotkey-triggered (wake_by_voice=False)
+        self.assertFalse(listener.wake_by_voice)
+        self.assertFalse(listener.sm.wake_by_voice)
 
-    def test_extract_text_delta_and_final_response(self) -> None:
-        ev = {
-            "event": "step_update",
-            "step": {"agent_response": {"text_delta": "先建工具厂"}},
-        }
-        self.assertEqual(extract_text_delta(ev), "先建工具厂")
-
-        res_ev = {"event": "result", "status": "ok", "response": "先建工具厂和铁矿。"}
-        self.assertEqual(extract_final_response(res_ev), ("先建工具厂和铁矿。", None))
-
-        err_ev = {"event": "result", "status": "error", "error": {"message": "quota exceeded"}}
-        self.assertEqual(extract_final_response(err_ev), ("", "quota exceeded"))
-
-    def test_persistent_stream_json_roundtrip_with_fake_cli(self) -> None:
-        """Spawn a tiny Python subprocess mimicking `agy --input-format stream-json --output-format stream-json`."""
-        fake_script = (
-            "import json, sys\n"
-            "print(json.dumps({'event': 'init'}), flush=True)\n"
-            "for line in sys.stdin:\n"
-            "    msg = json.loads(line)\n"
-            "    content = msg['message']['content']\n"
-            "    print(json.dumps({'event': 'step_update', 'text_delta': '收到:'}), flush=True)\n"
-            "    print(json.dumps({'event': 'result', 'status': 'ok', 'response': '收到:' + content.splitlines()[-1]}), flush=True)\n"
+        wake_listener = VoiceListener(
+            voice_cfg={"enabled": True, "wake_by_voice": True},
+            model_dir=Path("/tmp/unused_vosk"),
+            on_start_record=lambda: None,
+            on_stop_record=lambda _t: None,
+            on_screenshot=lambda: None,
+            on_partial_text=lambda _t: None,
+            on_level=lambda _v: None,
+            on_status=lambda _s: None,
         )
-        cfg = {
-            "executable": sys.executable,
-            "model": "gemini-helium",
-            "effort": "low",
-            "mode": "auto",
-            "turn_timeout_seconds": 10,
-            "system_prompt": "简短回答",
-        }
-        client = AgyStreamClient(cfg, screenshots_dir=Path("/tmp/vic3_test_shots"))
-        with patch.object(client, "_build_command", return_value=[sys.executable, "-u", "-c", fake_script]):
-            deltas: list[str] = []
-            r1 = client.ask("怎么降赤字", on_delta=deltas.append)
-            self.assertEqual(deltas, ["收到:"])
-            self.assertEqual(r1, "收到:玩家提问：怎么降赤字")
+        self.assertTrue(wake_listener.wake_by_voice)
+        self.assertTrue(wake_listener.sm.wake_by_voice)
 
-            # Second turn reuses the same persistent process
-            r2 = client.ask("那关税呢")
-            self.assertEqual(r2, "收到:玩家提问：那关税呢")
-            client.close()
+        # Pausing while recording cancels cleanly and does NOT emit a half-spoken question
+        listener.toggle_manual_recording()
+        self.assertTrue(listener.is_recording)
+        listener.set_paused(True)
+        self.assertFalse(listener.is_recording)
+        self.assertTrue(listener.paused)
+        self.assertEqual(cancelled, [True])
+        self.assertEqual(stopped, [])
+
+        # TTS muting/unmuting MUST NOT unpause a user-paused microphone
+        listener.set_tts_muted(True)
+        self.assertTrue(listener.tts_muted)
+        self.assertTrue(listener.paused)
+        listener.set_tts_muted(False)
+        self.assertFalse(listener.tts_muted)
+        self.assertTrue(listener.paused)
+        self.assertTrue(listener._is_effectively_muted())
+
+        # When user resumes, TTS mute drains queue, flags recognizer reset, and enforces tail cooldown
+        listener.set_paused(False)
+        time.sleep(0.10)
+        self.assertFalse(listener._is_effectively_muted())
+
+        listener._audio_q.put(b"\x00\x01" * 100)
+        listener.set_tts_muted(True)
+        self.assertTrue(listener._audio_q.empty())
+        self.assertTrue(listener._need_recognizer_reset)
+        self.assertTrue(listener._is_effectively_muted())
+
+        listener.set_tts_muted(False)
+        self.assertTrue(listener._is_effectively_muted())
+        time.sleep(0.11)
+        self.assertFalse(listener._is_effectively_muted())
+
+        # Pressing manual hotkey while TTS is muted immediately clears TTS mute/cooldown to start recording
+        listener.set_tts_muted(True)
+        listener.toggle_manual_recording()
+        self.assertTrue(listener.is_recording)
+        self.assertFalse(listener.tts_muted)
+        self.assertFalse(listener._is_effectively_muted())
+        listener.set_paused(True)
+
+    def test_grave_hotkey_helpers_normalization_and_labels(self) -> None:
+        for alias in ("`", "~", "·", "grave", "backtick", "tilde", "oem_3", "vk_oem_3", "<grave>"):
+            self.assertTrue(is_grave_binding(alias), f"Expected grave binding: {alias!r}")
+            self.assertEqual(format_hotkey_label(alias), "`/·键")
+            self.assertEqual(normalize_hotkey(alias), "`")
+
+        for non_grave in ("f9", "ctrl+f10", "ctrl+`", "f", "alt+s"):
+            self.assertFalse(is_grave_binding(non_grave), f"Should not be bare grave: {non_grave!r}")
+
+        # Windows VK_OEM_3 (192), English IME (` / ~), Chinese IME (· / ～), and X11 keysyms
+        self.assertTrue(is_grave_key(vk=192, char=None))
+        self.assertTrue(is_grave_key(vk=192, char="`"))
+        self.assertTrue(is_grave_key(vk=192, char="~"))
+        self.assertTrue(is_grave_key(vk=229, char="·"))  # Windows Chinese IME VK_PROCESSKEY
+        self.assertTrue(is_grave_key(vk=None, char="·"))
+        self.assertTrue(is_grave_key(vk=None, char="～"))
+        self.assertTrue(is_grave_key(vk=0x60, char=None))
+        self.assertTrue(is_grave_key(vk=0x7E, char=None))
+        self.assertFalse(is_grave_key(vk=65, char="a"))
+        self.assertFalse(is_grave_key(vk=None, char=None))
+
+        self.assertEqual(format_hotkey_label("ctrl+f10"), "CTRL+F10")
+        self.assertEqual(normalize_hotkey("ctrl+f9"), "<ctrl>+<f9>")
+        self.assertEqual(normalize_hotkey("CTRL + Shift + S"), "<ctrl>+<shift>+s")
+        self.assertEqual(normalize_hotkey("f10"), "<f10>")
+        self.assertEqual(normalize_hotkey("f"), "f")
+        self.assertEqual(normalize_hotkey("<alt>+<f8>"), "<alt>+<f8>")
+
+    def test_global_hotkey_manager_grave_vk192_debounce_and_modifier_filter(self) -> None:
+        captured_hotkeys: dict[str, object] = {}
+        captured_callbacks: dict[str, object] = {}
+        started_listeners: list[MagicMock] = []
+
+        class _FakeGlobalHotKeys:
+            def __init__(self, mapping: dict[str, object]) -> None:
+                captured_hotkeys.update(mapping)
+                self.mock = MagicMock()
+                started_listeners.append(self.mock)
+
+            def start(self) -> None:
+                self.mock.start()
+
+            def stop(self) -> None:
+                self.mock.stop()
+
+        class _FakeListener:
+            def __init__(self, on_press: object = None, on_release: object = None) -> None:
+                captured_callbacks["on_press"] = on_press
+                captured_callbacks["on_release"] = on_release
+                self.mock = MagicMock()
+                started_listeners.append(self.mock)
+
+            def start(self) -> None:
+                self.mock.start()
+
+            def stop(self) -> None:
+                self.mock.stop()
+
+        fake_keyboard = types.ModuleType("pynput.keyboard")
+        fake_keyboard.GlobalHotKeys = _FakeGlobalHotKeys  # type: ignore[attr-defined]
+        fake_keyboard.Listener = _FakeListener  # type: ignore[attr-defined]
+        fake_pynput = types.ModuleType("pynput")
+        fake_pynput.keyboard = fake_keyboard  # type: ignore[attr-defined]
+
+        rec_hits: list[int] = []
+        shot_cb = MagicMock()
+        listen_cb = MagicMock()
+        mgr = GlobalHotkeyManager(
+            hotkeys_cfg={
+                "toggle_record": "`",
+                "take_screenshot": "ctrl+f10",
+                "toggle_listen": "ctrl+f8",
+            },
+            on_toggle_record=lambda: rec_hits.append(1),
+            on_screenshot=shot_cb,
+            on_toggle_listen=listen_cb,
+        )
+
+        with patch.dict(sys.modules, {"pynput": fake_pynput, "pynput.keyboard": fake_keyboard}):
+            mgr.start()
+
+        # Non-grave shortcuts registered via GlobalHotKeys; grave routed to VK-aware Listener
+        self.assertIn("<ctrl>+<f10>", captured_hotkeys)
+        self.assertIn("<ctrl>+<f8>", captured_hotkeys)
+        self.assertNotIn("`", captured_hotkeys)
+        on_press = captured_callbacks["on_press"]
+        on_release = captured_callbacks["on_release"]
+        assert callable(on_press) and callable(on_release)
+
+        key_vk192 = types.SimpleNamespace(vk=192, char=None)
+        key_cn_dot = types.SimpleNamespace(vk=229, char="·")
+        key_ctrl_l = types.SimpleNamespace(name="ctrl_l")
+        key_alt_l = types.SimpleNamespace(name="alt_l")
+        key_other = types.SimpleNamespace(vk=65, char="a")
+
+        clock = [10.0]
+        with patch("src.hotkeys.time.monotonic", side_effect=lambda: clock[0]):
+            # 1. Normal Windows VK_OEM_3 press triggers once
+            on_press(key_vk192)
+            self.assertEqual(len(rec_hits), 1)
+
+            # 2. Release + rapid re-press within 180ms debounce window must NOT fire
+            on_release(key_vk192)
+            clock[0] += 0.08
+            on_press(key_cn_dot)
+            self.assertEqual(len(rec_hits), 1)
+            on_release(key_cn_dot)
+
+            # 3. Press after >= 180ms under Chinese IME (·) fires
+            clock[0] += 0.15  # 10.23 -> 0.23s since last trigger
+            on_press(key_cn_dot)
+            self.assertEqual(len(rec_hits), 2)
+
+            # 4. Key-hold OS auto-repeat before release (even after >180ms) must NOT double-fire
+            clock[0] += 0.50
+            on_press(key_cn_dot)
+            self.assertEqual(len(rec_hits), 2)
+            on_release(key_cn_dot)
+
+            # 5. Held modifier (Ctrl / Alt) suppresses `/· trigger
+            clock[0] += 0.50
+            on_press(key_ctrl_l)
+            on_press(key_vk192)
+            on_release(key_vk192)
+            on_release(key_ctrl_l)
+            self.assertEqual(len(rec_hits), 2)
+
+            on_press(key_alt_l)
+            on_press(key_vk192)
+            on_release(key_vk192)
+            on_release(key_alt_l)
+            self.assertEqual(len(rec_hits), 2)
+
+            # 6. Unrelated key ignored; clean press after modifiers released fires again
+            on_press(key_other)
+            on_release(key_other)
+            self.assertEqual(len(rec_hits), 2)
+
+            clock[0] += 0.30
+            on_press(key_vk192)
+            self.assertEqual(len(rec_hits), 3)
+
+        mgr.stop()
+        for m in started_listeners:
+            m.stop.assert_called_once()
+
+
+class TestScreenCapturer(unittest.TestCase):
+    """Tests for JPEG 1440px Q80 resize, RGBA handling, Unicode paths, and mixed pruning."""
+
+    def test_jpeg_1440_q80_resize_unicode_dir_and_mixed_pruning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp) / "截图目录_中文"
+            tmp_dir.mkdir()
+            old_png = tmp_dir / "vic3_20200101_000000_000.png"
+            Image.new("RGB", (100, 100), color="red").save(old_png, format="PNG")
+
+            cap = ScreenCapturer(
+                {"monitor_index": 1, "max_width": 1440, "format": "jpeg", "quality": 80, "max_history": 2},
+                save_dir=tmp_dir,
+            )
+            p1 = cap.save_image(Image.new("RGBA", (2560, 1440), color=(0, 128, 255, 255)))
+            time.sleep(0.02)
+            p2 = cap.save_image(Image.new("RGB", (2560, 1440), color="green"))
+
+            self.assertEqual(p1.suffix, ".jpg")
+            self.assertEqual(p2.suffix, ".jpg")
+            with Image.open(p2) as saved:
+                self.assertEqual(saved.size, (1440, 810))
+                self.assertEqual(saved.format, "JPEG")
+
+            self.assertFalse(old_png.exists())
+            self.assertTrue(p1.exists())
+            self.assertTrue(p2.exists())
+
+
+class TestConfigAndModuleIntegrity(unittest.TestCase):
+    """Verifies config parity, BOM tolerance, syntax compilation, and UI/main integration."""
+
+    def test_config_json_matches_defaults_and_handles_bom_override(self) -> None:
+        cfg = load_config()
+        self.assertEqual(cfg, DEFAULT_CONFIG)
+        self.assertEqual(cfg["agy"]["model"], "gemini-helium")
+        self.assertEqual(cfg["agy"]["effort"], "low")
+        self.assertEqual(cfg["agy"]["knowledge_path"], "knowledge")
+        self.assertIs(cfg["voice"]["wake_by_voice"], False)
+        self.assertEqual(cfg["voice"]["cue_volume"], 0.18)
+        self.assertEqual(cfg["hotkeys"]["toggle_record"], "`")
+        self.assertEqual(cfg["screenshot"]["max_width"], 1440)
+        self.assertEqual(cfg["screenshot"]["format"], "jpeg")
+        self.assertEqual(cfg["screenshot"]["quality"], 80)
+        self.assertEqual(cfg["tts"]["engine"], "auto")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            custom = Path(tmp) / "custom.json"
+            custom.write_bytes(
+                '\ufeff{"tts": {"voice": "zh-CN-YunjianNeural"}, "voice": {"wake_by_voice": true}}'.encode("utf-8")
+            )
+            merged = load_config(custom)
+            self.assertEqual(merged["tts"]["voice"], "zh-CN-YunjianNeural")
+            self.assertEqual(merged["tts"]["engine"], "auto")
+            self.assertIs(merged["voice"]["wake_by_voice"], True)
+            # DEFAULT_CONFIG must never be mutated
+            self.assertIs(DEFAULT_CONFIG["voice"]["wake_by_voice"], False)
+            self.assertEqual(DEFAULT_CONFIG["tts"]["voice"], "zh-CN-XiaoxiaoNeural")
+
+    def test_all_python_files_compile_and_ui_global_hotkey_entry_guard(self) -> None:
+        py_files = [APP_ROOT / "main.py", *sorted((APP_ROOT / "src").glob("*.py")), Path(__file__).resolve()]
+        self.assertGreaterEqual(len(py_files), 10)
+        for path in py_files:
+            source = path.read_text(encoding="utf-8")
+            ast.parse(source, filename=str(path))
+            py_compile.compile(str(path), doraise=True)
+
+        # Verify src.ui & main bind cleanly and _on_global_toggle_record respects text-entry focus
+        fake_ctk = types.ModuleType("customtkinter")
+        fake_ctk.CTk = type("CTk", (), {})  # type: ignore[attr-defined]
+        fake_ctk.CTkImage = type("CTkImage", (), {})  # type: ignore[attr-defined]
+        with patch.dict(sys.modules, {"customtkinter": fake_ctk}):
+            sys.modules.pop("src.ui", None)
+            sys.modules.pop("main", None)
+            import main as main_mod
+            import src.ui as ui_mod
+
+            self.assertTrue(hasattr(ui_mod, "Vic3AssistantApp"))
+            self.assertEqual(len(ui_mod.VOICE_PRESETS), 5)
+            self.assertTrue(callable(main_mod.main))
+
+            inner_entry = object()
+            outer_entry = types.SimpleNamespace(_entry=inner_entry)
+            fake_app = types.SimpleNamespace(
+                entry=outer_entry,
+                toggle_record=MagicMock(),
+                focus_get=lambda: inner_entry,
+            )
+            # Typing in inner entry -> must NOT hijack `/· hotkey
+            ui_mod.Vic3AssistantApp._on_global_toggle_record(fake_app)
+            fake_app.toggle_record.assert_not_called()
+
+            # Focus on outer CTkEntry -> must NOT hijack `/· hotkey
+            fake_app.focus_get = lambda: outer_entry
+            ui_mod.Vic3AssistantApp._on_global_toggle_record(fake_app)
+            fake_app.toggle_record.assert_not_called()
+
+            # Game window focused (Tkinter focus_get() returns None) -> triggers toggle_record
+            fake_app.focus_get = lambda: None
+            ui_mod.Vic3AssistantApp._on_global_toggle_record(fake_app)
+            fake_app.toggle_record.assert_called_once()
+
+            sys.modules.pop("src.ui", None)
+            sys.modules.pop("main", None)
 
 
 if __name__ == "__main__":

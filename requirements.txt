@@ -3,13 +3,14 @@ customtkinter>=5.2.2
 Pillow>=10.0.0
 mss>=9.0.1
 
-# Offline Voice Recognition & Audio Capture
+# Offline Voice Recognition & Soft Chime Synthesis
 sounddevice>=0.4.7
 numpy>=1.26.0
 vosk>=0.3.45
 
-# Global Hotkeys & Optional Local TTS
+# Global Hotkeys & Multi-Engine Chinese TTS
 pynput>=1.7.7
+edge-tts>=6.1.12
 pyttsx3>=2.90
 
 # Optional: High-accuracy Whisper backend (uncomment if desired)

@@ -1,4 +1,4 @@
-"""Offline voice listener with Chinese keyword state machine (开始 / 结束 / 截图)."""
+"""Offline voice recognizer with hotkey-triggered recording (default) or optional voice-wake mode."""
 
 from __future__ import annotations
 
@@ -21,7 +21,6 @@ def normalize_cn_text(text: str) -> str:
 def find_keyword(text: str, keywords: list[str]) -> tuple[int, str] | None:
     """Return (earliest_index, matched_keyword) preferring longer keywords on ties."""
     best: tuple[int, str] | None = None
-    # Sort longest first so "开始提问" wins over "开始" at the same index
     for kw in sorted(keywords, key=len, reverse=True):
         if not kw:
             continue
@@ -34,23 +33,45 @@ def find_keyword(text: str, keywords: list[str]) -> tuple[int, str] | None:
 
 @dataclass
 class VoiceCommandStateMachine:
-    """Pure state machine for voice command detection: 开始 / 结束 / 截图."""
+    """Pure state machine for voice command detection.
+
+    When `wake_by_voice=False` (default): idle speech is completely ignored (zero false wakes);
+    recording is started via the Esc-below `/·` hotkey or UI button, and while recording
+    the user can stop via hotkey OR stop_keywords ('结束'), and trigger screenshots via
+    screenshot_keywords ('截图') or hotkey.
+    """
 
     start_keywords: list[str]
     stop_keywords: list[str]
     screenshot_keywords: list[str]
+    wake_by_voice: bool = False
     recording: bool = False
     recorded_segments: list[str] = field(default_factory=list)
     _screenshot_triggered_in_partial: bool = False
     _start_handled_in_partial: bool = False
 
     def start_manual_recording(self) -> bool:
-        """Start recording via hotkey/button. Returns True if state changed."""
+        """Start recording via hotkey/button. Returns True if state changed.
+
+        Keeps `_start_handled_in_partial = False` so spoken phrases containing
+        '开始' (e.g. '一开始选瑞典怎么玩') are NOT stripped when recording manually.
+        """
         if self.recording:
             return False
         self.recording = True
         self.recorded_segments.clear()
-        self._start_handled_in_partial = True
+        self._start_handled_in_partial = False
+        self._screenshot_triggered_in_partial = False
+        return True
+
+    def cancel_recording(self) -> bool:
+        """Abort current recording silently without emitting a question."""
+        if not self.recording:
+            return False
+        self.recording = False
+        self.recorded_segments.clear()
+        self._start_handled_in_partial = False
+        self._screenshot_triggered_in_partial = False
         return True
 
     def stop_manual_recording(self, current_partial: str = "") -> str:
@@ -68,17 +89,19 @@ class VoiceCommandStateMachine:
 
     def _finalize_segments(self) -> str:
         text = "".join(self.recorded_segments).strip()
-        # Strip any lingering trailing stop keywords
         for kw in sorted(self.stop_keywords, key=len, reverse=True):
             if text.endswith(kw):
                 text = text[: -len(kw)].strip()
         return text
 
     def process_partial(self, raw_partial: str) -> list[tuple[str, str]]:
-        """Process streaming partial text for low-latency wake/screenshot triggers."""
+        """Process streaming partial text for low-latency triggers."""
         actions: list[tuple[str, str]] = []
         text = normalize_cn_text(raw_partial)
         if not text:
+            return actions
+
+        if not self.wake_by_voice and not self.recording:
             return actions
 
         if not self._screenshot_triggered_in_partial:
@@ -87,7 +110,7 @@ class VoiceCommandStateMachine:
                 self._screenshot_triggered_in_partial = True
                 actions.append(("screenshot", shot_hit[1]))
 
-        if not self.recording and not self._start_handled_in_partial:
+        if self.wake_by_voice and not self.recording and not self._start_handled_in_partial:
             start_hit = find_keyword(text, self.start_keywords)
             if start_hit is not None:
                 self.recording = True
@@ -110,12 +133,17 @@ class VoiceCommandStateMachine:
         if not text:
             return actions
 
+        if not self.wake_by_voice and not self.recording:
+            return actions
+
         if not was_shot_handled:
             shot_hit = find_keyword(text, self.screenshot_keywords)
             if shot_hit is not None:
                 actions.append(("screenshot", shot_hit[1]))
 
         if not self.recording:
+            if not self.wake_by_voice:
+                return actions
             start_hit = find_keyword(text, self.start_keywords)
             if start_hit is None:
                 return actions
@@ -123,17 +151,18 @@ class VoiceCommandStateMachine:
             self.recorded_segments.clear()
             if not was_start_handled:
                 actions.append(("start_record", start_hit[1]))
-            # Keep whatever was spoken after the start keyword
             remainder = text[start_hit[0] + len(start_hit[1]) :]
         else:
-            # If start was already triggered in partial for this same utterance, strip prefix up to start keyword
-            start_hit = find_keyword(text, self.start_keywords) if was_start_handled else None
+            start_hit = (
+                find_keyword(text, self.start_keywords)
+                if (self.wake_by_voice and was_start_handled)
+                else None
+            )
             if start_hit is not None:
                 remainder = text[start_hit[0] + len(start_hit[1]) :]
             else:
                 remainder = text
 
-        # Check if stop keyword is inside this finalized segment
         stop_hit = find_keyword(remainder, self.stop_keywords)
         if stop_hit is not None:
             before_stop = remainder[: stop_hit[0]]
@@ -185,7 +214,11 @@ def ensure_vosk_model(
 
 
 class VoiceListener:
-    """Continuous low-CPU microphone listener using sounddevice + Vosk (+ optional faster-whisper)."""
+    """Offline microphone recognizer using sounddevice + Vosk (+ optional faster-whisper).
+
+    In hotkey mode (`wake_by_voice=False`, default), idle PCM audio is discarded without
+    running Vosk decoding (~0% idle CPU, zero false triggers).
+    """
 
     def __init__(
         self,
@@ -197,6 +230,7 @@ class VoiceListener:
         on_partial_text: Callable[[str], None],
         on_level: Callable[[float], None],
         on_status: Callable[[str], None],
+        on_cancel_record: Callable[[], None] | None = None,
     ) -> None:
         self.cfg = voice_cfg
         self.model_dir = model_dir
@@ -206,20 +240,27 @@ class VoiceListener:
         self.on_partial_text = on_partial_text
         self.on_level = on_level
         self.on_status = on_status
+        self.on_cancel_record = on_cancel_record or (lambda: None)
 
         self.sample_rate = int(voice_cfg.get("sample_rate", 16000))
         self.engine = str(voice_cfg.get("engine", "vosk")).lower()
+        self.wake_by_voice = bool(voice_cfg.get("wake_by_voice", False))
         self.max_record_seconds = float(voice_cfg.get("max_record_seconds", 30))
+        self.tts_cooldown_seconds = float(voice_cfg.get("tts_cooldown_seconds", 0.25))
 
         self.sm = VoiceCommandStateMachine(
             start_keywords=list(voice_cfg.get("start_keywords", ["开始"])),
             stop_keywords=list(voice_cfg.get("stop_keywords", ["结束"])),
             screenshot_keywords=list(voice_cfg.get("screenshot_keywords", ["截图"])),
+            wake_by_voice=self.wake_by_voice,
         )
 
         self._audio_q: queue.Queue[bytes] = queue.Queue()
         self._stop_event = threading.Event()
-        self._paused = not bool(voice_cfg.get("enabled", True))
+        self._user_paused = not bool(voice_cfg.get("enabled", True))
+        self._tts_muted = False
+        self._mute_until: float = 0.0
+        self._need_recognizer_reset = False
         self._thread: threading.Thread | None = None
         self._record_started_at: float = 0.0
         self._last_partial: str = ""
@@ -229,31 +270,81 @@ class VoiceListener:
 
     @property
     def paused(self) -> bool:
-        return self._paused
+        """Whether the user explicitly paused voice listening (separate from TTS auto-mute)."""
+        return self._user_paused
+
+    @property
+    def tts_muted(self) -> bool:
+        return self._tts_muted
 
     @property
     def is_recording(self) -> bool:
         return self.sm.recording
 
+    def _is_effectively_muted(self) -> bool:
+        return self._user_paused or self._tts_muted or (time.monotonic() < self._mute_until)
+
+    def _drain_audio_queue(self) -> None:
+        while True:
+            try:
+                self._audio_q.get_nowait()
+            except queue.Empty:
+                break
+
     def set_paused(self, paused: bool) -> None:
-        self._paused = paused
-        if paused and self.sm.recording:
-            self.toggle_manual_recording()
+        """Pause or resume voice recognition by user action. Aborts any active recording cleanly."""
+        cancelled = False
+        with self._lock:
+            self._user_paused = paused
+            if paused:
+                cancelled = self.sm.cancel_recording()
+                self._last_partial = ""
+                self._pcm_buffer.clear()
+                self._need_recognizer_reset = True
+                self._drain_audio_queue()
+        if cancelled:
+            self.on_cancel_record()
+
+    def set_tts_muted(self, muted: bool) -> None:
+        """Temporarily mute recognition while TTS is speaking to prevent speaker echo triggers."""
+        with self._lock:
+            self._tts_muted = muted
+            self._need_recognizer_reset = True
+            self._drain_audio_queue()
+            self._last_partial = ""
+            if not muted:
+                self._mute_until = time.monotonic() + self.tts_cooldown_seconds
 
     def toggle_manual_recording(self) -> None:
-        """Toggle recording manually via hotkey (F9) or UI button."""
+        """Toggle recording via hotkey (Esc-below `/·` key) or UI button."""
+        action: str | None = None
+        text_to_send = ""
+        pcm_copy = b""
         with self._lock:
             if not self.sm.recording:
+                # Allow manual hotkey to override TTS mute/cooldown immediately since UI interrupts TTS
+                self._tts_muted = False
+                self._mute_until = 0.0
+                self._need_recognizer_reset = True
+                self._drain_audio_queue()
                 self.sm.start_manual_recording()
                 self._record_started_at = time.monotonic()
                 self._pcm_buffer.clear()
-                self.on_start_record()
+                self._last_partial = ""
+                action = "start"
             else:
-                text = self.sm.stop_manual_recording(self._last_partial)
+                text_to_send = self.sm.stop_manual_recording(self._last_partial)
                 self._last_partial = ""
                 pcm_copy = bytes(self._pcm_buffer)
                 self._pcm_buffer.clear()
-                self._emit_question(text, pcm_copy)
+                self._need_recognizer_reset = True
+                self._drain_audio_queue()
+                action = "stop"
+
+        if action == "start":
+            self.on_start_record()
+        elif action == "stop":
+            self._emit_question(text_to_send, pcm_copy)
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -289,7 +380,7 @@ class VoiceListener:
         segments, _info = self._whisper_model.transcribe(
             audio,
             language="zh",
-            initial_prompt="维多利亚3 游戏术语：建筑部门、生活水平、利益集团、法律、赤字、关税、市场、省份、贸易路线。",
+            initial_prompt="维多利亚3 游戏术语：建筑部门、生活水平、利益集团、法律、赤字、关税、市场、省份、贸易中心、瑞典、普鲁士。",
         )
         text = "".join(seg.text for seg in segments).strip()
         for kw in sorted(self.sm.stop_keywords, key=len, reverse=True):
@@ -313,21 +404,28 @@ class VoiceListener:
             recognizer = KaldiRecognizer(model, self.sample_rate)
             recognizer.SetWords(False)
         except Exception as exc:
-            self.on_status(f"语音引擎初始化失败（仍可使用快捷键或文字输入）: {exc}")
+            self.on_status(f"语音引擎初始化失败（仍可使用打字输入）: {exc}")
             return
 
         def _audio_cb(indata: Any, _frames: int, _time_info: Any, status: Any) -> None:
             if status:
                 return
             pcm = bytes(indata)
-            self._audio_q.put(pcm)
-            # Compute normalized RMS volume for UI meter
-            samples = np.frombuffer(pcm, dtype=np.int16)
-            if samples.size > 0:
-                rms = float(np.sqrt(np.mean(samples.astype(np.float32) ** 2))) / 32768.0
-                self.on_level(min(1.0, rms * 6.0))
+            # Only enqueue audio when decoding is active (hotkey-recording or voice-wake mode)
+            if self.wake_by_voice or self.sm.recording:
+                self._audio_q.put(pcm)
+                samples = np.frombuffer(pcm, dtype=np.int16)
+                if samples.size > 0:
+                    rms = float(np.sqrt(np.mean(samples.astype(np.float32) ** 2))) / 32768.0
+                    self.on_level(min(1.0, rms * 6.0))
+            else:
+                self.on_level(0.0)
 
-        self.on_status("语音监听已就绪：说「开始」「结束」「截图」或按 F9/F10")
+        if self.wake_by_voice:
+            self.on_status("离线语音就绪：说「开始」「结束」「截图」或按 Esc 下方 ` 键")
+        else:
+            self.on_status("离线语音就绪：按 Esc 下方「` / ·」键开始或结束录音（录音中可说「截图」或「结束」）")
+
         device = self.cfg.get("input_device")
 
         try:
@@ -341,15 +439,29 @@ class VoiceListener:
             ):
                 while not self._stop_event.is_set():
                     try:
-                        data = self._audio_q.get(timeout=0.2)
+                        data = self._audio_q.get(timeout=0.15)
                     except queue.Empty:
                         self._check_record_timeout()
                         continue
 
-                    if self._paused:
+                    if self._is_effectively_muted() or (not self.wake_by_voice and not self.sm.recording):
+                        with self._lock:
+                            if self._need_recognizer_reset:
+                                recognizer.Reset()
+                                self._need_recognizer_reset = False
                         continue
 
+                    pending_actions: list[tuple[str, str, bytes]] = []
+                    partial_to_show: str | None = None
+
                     with self._lock:
+                        if self._need_recognizer_reset:
+                            recognizer.Reset()
+                            self._need_recognizer_reset = False
+
+                        if not self.wake_by_voice and not self.sm.recording:
+                            continue
+
                         if self.sm.recording:
                             self._pcm_buffer.extend(data)
 
@@ -358,41 +470,53 @@ class VoiceListener:
                             final_text = res.get("text", "")
                             self._last_partial = ""
                             actions = self.sm.process_final(final_text)
-                            self._dispatch_actions(actions)
                         else:
                             partial = json.loads(recognizer.PartialResult()).get("partial", "")
                             self._last_partial = partial
                             if self.sm.recording and partial:
-                                self.on_partial_text(normalize_cn_text(partial))
+                                partial_to_show = normalize_cn_text(partial)
                             actions = self.sm.process_partial(partial)
-                            self._dispatch_actions(actions)
+
+                        for action, payload in actions:
+                            if action == "start_record":
+                                self._record_started_at = time.monotonic()
+                                self._pcm_buffer.clear()
+                                pending_actions.append((action, payload, b""))
+                            elif action == "stop_record":
+                                pcm_copy = bytes(self._pcm_buffer)
+                                self._pcm_buffer.clear()
+                                self._need_recognizer_reset = True
+                                pending_actions.append((action, payload, pcm_copy))
+                            else:
+                                pending_actions.append((action, payload, b""))
+
+                    if partial_to_show:
+                        self.on_partial_text(partial_to_show)
+                    for action, payload, pcm_copy in pending_actions:
+                        if action == "screenshot":
+                            self.on_screenshot()
+                        elif action == "start_record":
+                            self.on_start_record()
+                        elif action == "stop_record":
+                            self._emit_question(payload, pcm_copy)
 
                     self._check_record_timeout()
         except Exception as exc:
             self.on_status(f"麦克风打开失败: {exc}")
 
     def _check_record_timeout(self) -> None:
+        timed_out_text: str | None = None
+        pcm_copy = b""
         with self._lock:
             if (
                 self.sm.recording
                 and self._record_started_at > 0
                 and (time.monotonic() - self._record_started_at) >= self.max_record_seconds
             ):
-                text = self.sm.stop_manual_recording(self._last_partial)
+                timed_out_text = self.sm.stop_manual_recording(self._last_partial)
                 self._last_partial = ""
                 pcm_copy = bytes(self._pcm_buffer)
                 self._pcm_buffer.clear()
-                self._emit_question(text, pcm_copy)
-
-    def _dispatch_actions(self, actions: list[tuple[str, str]]) -> None:
-        for action, payload in actions:
-            if action == "screenshot":
-                self.on_screenshot()
-            elif action == "start_record":
-                self._record_started_at = time.monotonic()
-                self._pcm_buffer.clear()
-                self.on_start_record()
-            elif action == "stop_record":
-                pcm_copy = bytes(self._pcm_buffer)
-                self._pcm_buffer.clear()
-                self._emit_question(payload, pcm_copy)
+                self._need_recognizer_reset = True
+        if timed_out_text is not None:
+            self._emit_question(timed_out_text, pcm_copy)
