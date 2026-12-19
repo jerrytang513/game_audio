@@ -210,7 +210,8 @@ class HistoryStore:
         )
         tmp_path = self.history_dir / f".index.json.tmp.{os.getpid()}.{threading.get_ident()}"
         try:
-            tmp_path.write_text(payload + "\n", encoding="utf-8", newline="\n")
+            with tmp_path.open("w", encoding="utf-8", newline="\n") as f:
+                f.write(payload + "\n")
             os.replace(tmp_path, self.index_path)
         finally:
             if tmp_path.exists():
@@ -266,7 +267,8 @@ class HistoryStore:
             path = self._session_file_unlocked(target)
             tmp_path = self.history_dir / f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
             try:
-                tmp_path.write_text("", encoding="utf-8", newline="\n")
+                with tmp_path.open("w", encoding="utf-8", newline="\n") as f:
+                    f.write("")
                 os.replace(tmp_path, path)
             finally:
                 if tmp_path.exists():

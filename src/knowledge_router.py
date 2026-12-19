@@ -543,7 +543,8 @@ class KnowledgeRouter:
 
             tmp_path = target_dir / f".{file_path.name}.tmp.{os.getpid()}"
             try:
-                tmp_path.write_text(payload, encoding="utf-8", newline="\n")
+                with tmp_path.open("w", encoding="utf-8", newline="\n") as f:
+                    f.write(payload)
                 os.replace(tmp_path, file_path)
             finally:
                 if tmp_path.exists():
