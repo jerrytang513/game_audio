@@ -69,9 +69,11 @@ from src.game_profiles import (
     format_model_short_name,
     load_last_active_game,
     load_saved_model_selection,
+    load_saved_monitor_index,
     match_model_preset_label,
     save_last_active_game,
     save_model_selection,
+    save_monitor_index,
 )
 from src.history_store import HistoryStore, extract_campaign_setup_candidate
 from src.hotkeys import (
@@ -82,7 +84,12 @@ from src.hotkeys import (
     normalize_hotkey,
 )
 from src.knowledge_router import KnowledgeRouter, sanitize_filename
-from src.screen_capture import ScreenCapturer
+from src.screen_capture import (
+    ScreenCapturer,
+    describe_monitors,
+    normalize_monitor_choice,
+    select_monitor_index,
+)
 from src.voice_engine import (
     VoiceCommandStateMachine,
     VoiceListener,
@@ -1431,6 +1438,108 @@ class TestScreenCapturer(unittest.TestCase):
             self.assertTrue(p1.exists())
             self.assertTrue(p2.exists())
 
+    def test_smart_monitor_selection_persistence_and_clipboard_image_paste(self) -> None:
+        # 1. Monitor choice normalization
+        self.assertEqual(normalize_monitor_choice(None), "auto")
+        self.assertEqual(normalize_monitor_choice(0), "auto")
+        self.assertEqual(normalize_monitor_choice("auto"), "auto")
+        self.assertEqual(normalize_monitor_choice(True), "auto")
+        self.assertEqual(normalize_monitor_choice("2"), 2)
+        self.assertEqual(normalize_monitor_choice(1), 1)
+        self.assertEqual(normalize_monitor_choice("invalid"), "auto")
+
+        # 2. Classic Windows dual-monitor trap: monitors[1] is secondary (-1920,0), monitors[2] is primary (0,0)
+        dual_flipped = [
+            {"left": -1920, "top": 0, "width": 4480, "height": 1440},  # virtual desktop
+            {"left": -1920, "top": 0, "width": 1920, "height": 1080},  # secondary screen
+            {"left": 0, "top": 0, "width": 2560, "height": 1440},      # Windows primary gaming screen
+        ]
+        self.assertEqual(select_monitor_index(dual_flipped, "auto", app_window_center=None), 2)
+        self.assertEqual(select_monitor_index(dual_flipped, "auto", app_window_center=(-900, 500)), 2)
+        self.assertEqual(select_monitor_index(dual_flipped, 1, app_window_center=(-900, 500)), 1)
+        self.assertEqual(select_monitor_index(dual_flipped, 2, app_window_center=(1200, 700)), 2)
+
+        # 3. Companion lives on (0,0) laptop screen while game runs on big 4K monitor[2]
+        laptop_plus_4k = [
+            {"left": 0, "top": 0, "width": 5760, "height": 2160},
+            {"left": 0, "top": 0, "width": 1920, "height": 1080},      # laptop screen holding app
+            {"left": 1920, "top": 0, "width": 3840, "height": 2160},   # big gaming screen
+        ]
+        self.assertEqual(select_monitor_index(laptop_plus_4k, "auto", app_window_center=(500, 400)), 2)
+
+        # 4. 3-monitor setup: exclude companion monitor[2], then prefer Windows primary (0,0)
+        triple = [
+            {"left": -1920, "top": 0, "width": 6400, "height": 1440},
+            {"left": -1920, "top": 0, "width": 1920, "height": 1080},
+            {"left": 2560, "top": 0, "width": 1920, "height": 1080},   # companion here
+            {"left": 0, "top": 0, "width": 2560, "height": 1440},      # Windows primary
+        ]
+        self.assertEqual(select_monitor_index(triple, "auto", app_window_center=(3200, 500)), 3)
+
+        # 5. Human-readable labels mark Windows primary with "主"
+        labels = describe_monitors(dual_flipped)
+        self.assertEqual(labels, [(1, "屏1 1920×1080"), (2, "屏2 2560×1440 主")])
+
+        # 6. Monitor persistence merges cleanly with active_game and model in app_state.json
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            save_last_active_game(tmp_dir, "civ6")
+            save_model_selection(tmp_dir, "gemini-4-neon", "medium", "high")
+            self.assertEqual(load_saved_monitor_index(tmp_dir, "auto"), "auto")
+
+            save_monitor_index(tmp_dir, 2)
+            self.assertEqual(load_saved_monitor_index(tmp_dir, "auto"), 2)
+            self.assertEqual(load_last_active_game(tmp_dir, ["vic3", "stellaris", "civ6"], "vic3"), "civ6")
+            self.assertEqual(
+                load_saved_model_selection(tmp_dir, "gemini-helium", "low", "medium"),
+                ("gemini-4-neon", "medium", "high"),
+            )
+
+            save_monitor_index(tmp_dir, "auto")
+            self.assertEqual(load_saved_monitor_index(tmp_dir, 1), "auto")
+
+            # 7. Clipboard image pasting: raw RGBA Image, copied Explorer image path, non-image clipboard, and pruning
+            shots_dir = tmp_dir / "shots"
+            cap = ScreenCapturer(
+                {"monitor_index": "auto", "max_width": 1440, "format": "jpeg", "quality": 80, "max_history": 2},
+                save_dir=shots_dir,
+            )
+
+            rgba_clip = Image.new("RGBA", (2000, 1000), color=(40, 120, 220, 128))
+            res_img = cap.save_clipboard_image(grab_fn=lambda: rgba_clip)
+            self.assertIsNotNone(res_img)
+            assert res_img is not None
+            paste_path1, orig_size1 = res_img
+            self.assertEqual(orig_size1, (2000, 1000))
+            self.assertTrue(paste_path1.name.startswith("paste_"))
+            self.assertEqual(paste_path1.suffix, ".jpg")
+            with Image.open(paste_path1) as saved1:
+                self.assertEqual(saved1.size, (1440, 720))
+                self.assertEqual(saved1.mode, "RGB")
+
+            # Explorer copied file list (skips non-image file, loads valid PNG)
+            copied_png = tmp_dir / "copied_from_explorer.png"
+            Image.new("RGB", (800, 600), color=(20, 200, 90)).save(copied_png, format="PNG")
+            time.sleep(0.02)
+            res_file = cap.save_clipboard_image(grab_fn=lambda: [str(tmp_dir / "notes.txt"), str(copied_png)])
+            self.assertIsNotNone(res_file)
+            assert res_file is not None
+            paste_path2, orig_size2 = res_file
+            self.assertEqual(orig_size2, (800, 600))
+            self.assertTrue(paste_path2.exists())
+
+            # Third paste prunes oldest paste_ file (max_history=2)
+            time.sleep(0.02)
+            res_img3 = cap.save_clipboard_image(grab_fn=lambda: Image.new("RGB", (640, 480), color="orange"))
+            self.assertIsNotNone(res_img3)
+            self.assertFalse(paste_path1.exists())
+            self.assertTrue(paste_path2.exists())
+
+            # Empty / text-only / error clipboard returns None cleanly
+            self.assertIsNone(cap.save_clipboard_image(grab_fn=lambda: None))
+            self.assertIsNone(cap.save_clipboard_image(grab_fn=lambda: [str(tmp_dir / "readme.txt")]))
+            self.assertIsNone(cap.save_clipboard_image(grab_fn=lambda: (_ for _ in ()).throw(RuntimeError("locked"))))
+
 
 class TestConfigAndModuleIntegrity(unittest.TestCase):
     """Verifies config parity, 3-game profiles, BOM tolerance, Python 3.9 safety, and UI/main integration."""
@@ -1452,6 +1561,7 @@ class TestConfigAndModuleIntegrity(unittest.TestCase):
         self.assertEqual(cfg["voice"]["whisper_compute_type"], "int8")
         self.assertEqual(cfg["voice"]["cue_volume"], 0.18)
         self.assertEqual(cfg["hotkeys"]["toggle_record"], "`")
+        self.assertEqual(cfg["screenshot"]["monitor_index"], "auto")
         self.assertEqual(cfg["screenshot"]["max_width"], 1440)
         self.assertEqual(cfg["screenshot"]["format"], "jpeg")
         self.assertEqual(cfg["screenshot"]["quality"], 80)
@@ -1656,6 +1766,33 @@ class TestConfigAndModuleIntegrity(unittest.TestCase):
             fake_app.focus_get = lambda: None
             ui_mod.Vic3AssistantApp._on_global_toggle_record(fake_app)
             fake_app.toggle_record.assert_called_once()
+
+            # Verify Ctrl+V returns "break" for images and None for normal text paste
+            fake_paste_app = types.SimpleNamespace(
+                paste_image_from_clipboard=MagicMock(return_value=True),
+            )
+            self.assertEqual(ui_mod.Vic3AssistantApp._on_ctrl_v(fake_paste_app), "break")
+            fake_paste_app.paste_image_from_clipboard = MagicMock(return_value=False)
+            self.assertIsNone(ui_mod.Vic3AssistantApp._on_ctrl_v(fake_paste_app))
+
+            # Verify submitting empty text with a pending image sends a default image-analysis prompt
+            sent_prompts: list[str] = []
+            fake_submit_app = types.SimpleNamespace(
+                _busy=False,
+                _pending_screenshot=Path("/tmp/paste_demo.jpg"),
+                entry=MagicMock(get=MagicMock(return_value="   ")),
+                tts=MagicMock(),
+                _send_to_helium=sent_prompts.append,
+            )
+            ui_mod.Vic3AssistantApp._submit_text_entry(fake_submit_app)
+            self.assertEqual(len(sent_prompts), 1)
+            self.assertIn("截图", sent_prompts[0])
+
+            # Empty text WITHOUT image must do nothing
+            sent_prompts.clear()
+            fake_submit_app._pending_screenshot = None
+            ui_mod.Vic3AssistantApp._submit_text_entry(fake_submit_app)
+            self.assertEqual(sent_prompts, [])
 
             sys.modules.pop("src.ui", None)
             sys.modules.pop("main", None)

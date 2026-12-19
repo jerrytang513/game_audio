@@ -184,3 +184,34 @@ def save_model_selection(
             "deep_effort": str(deep_effort).strip().lower(),
         },
     )
+
+
+def load_saved_monitor_index(
+    history_root: Path,
+    default_value: int | str = "auto",
+) -> int | str:
+    """Restore saved screenshot monitor choice (`'auto'` or 1-based int) from `app_state.json`."""
+    data = _load_app_state(history_root)
+    raw = data.get("monitor_index")
+    if raw is None:
+        return default_value
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
+        return raw
+    s = str(raw).strip().lower()
+    if s in ("auto", "0", "primary", "game"):
+        return "auto"
+    try:
+        idx = int(s)
+        return idx if idx >= 1 else default_value
+    except ValueError:
+        return default_value
+
+
+def save_monitor_index(history_root: Path, monitor_index: int | str) -> None:
+    """Atomically persist screenshot monitor choice while preserving other app_state keys."""
+    val: int | str = (
+        monitor_index
+        if isinstance(monitor_index, int) and not isinstance(monitor_index, bool) and monitor_index >= 1
+        else "auto"
+    )
+    _save_app_state(history_root, {"monitor_index": val})

@@ -22,9 +22,11 @@ from .game_profiles import (
     format_model_short_name,
     load_last_active_game,
     load_saved_model_selection,
+    load_saved_monitor_index,
     match_model_preset_label,
     save_last_active_game,
     save_model_selection,
+    save_monitor_index,
 )
 from .history_store import HistoryStore, extract_campaign_setup_candidate
 from .hotkeys import GlobalHotkeyManager, format_hotkey_label
@@ -128,7 +130,14 @@ class Vic3AssistantApp(ctk.CTk):
 
         # Core services scoped to current game profile
         screenshots_dir = resolve_path(str(shot_cfg.get("save_dir", "screenshots")))
-        self.capturer = ScreenCapturer(shot_cfg, screenshots_dir)
+        self._monitor_choice: int | str = load_saved_monitor_index(
+            self._history_root,
+            shot_cfg.get("monitor_index", "auto"),
+        )
+        shot_init_cfg = dict(shot_cfg)
+        shot_init_cfg["monitor_index"] = self._monitor_choice
+        self.capturer = ScreenCapturer(shot_init_cfg, screenshots_dir)
+        self._monitor_label_to_choice: dict[str, int | str] = {}
 
         self._restore_turns = int(hist_cfg.get("restore_turns", 3))
         self._restore_max_chars = int(hist_cfg.get("restore_max_chars", 240))
@@ -249,10 +258,11 @@ class Vic3AssistantApp(ctk.CTk):
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(4, weight=1)
 
-        # 0. Multi-Game Mode Selector (Victoria 3 | Stellaris | Civilization VI) + Model/Effort switcher
+        # 0. Multi-Game Mode Selector (Victoria 3 | Stellaris | Civilization VI) + Model & Monitor switchers
         mode_bar = ctk.CTkFrame(self, corner_radius=10)
         mode_bar.grid(row=0, column=0, padx=12, pady=(10, 4), sticky="ew")
-        mode_bar.grid_columnconfigure(1, weight=1)
+        mode_bar.grid_columnconfigure(1, weight=3)
+        mode_bar.grid_columnconfigure(3, weight=2)
 
         mode_labels = [p.short_label for p in self.profiles.values()]
         self.mode_selector = ctk.CTkSegmentedButton(
@@ -263,13 +273,13 @@ class Vic3AssistantApp(ctk.CTk):
             height=32,
         )
         self.mode_selector.set(self.current_profile.short_label)
-        self.mode_selector.grid(row=0, column=0, columnspan=2, padx=8, pady=(6, 4), sticky="ew")
+        self.mode_selector.grid(row=0, column=0, columnspan=4, padx=8, pady=(6, 4), sticky="ew")
 
         ctk.CTkLabel(
             mode_bar,
-            text="🧠 模型:",
+            text="🧠",
             font=self._font(12, weight="bold"),
-        ).grid(row=1, column=0, padx=(10, 6), pady=(0, 6))
+        ).grid(row=1, column=0, padx=(8, 4), pady=(0, 6))
 
         initial_model_label = match_model_preset_label(self._active_model, self._active_effort)
         model_values = [p[0] for p in MODEL_PRESETS]
@@ -286,14 +296,40 @@ class Vic3AssistantApp(ctk.CTk):
             values=model_values,
             variable=self.model_preset_var,
             command=self._on_model_preset_changed,
+            width=155,
             height=26,
+            dynamic_resizing=False,
             font=self._font(12),
             dropdown_font=self._font(12),
             fg_color="#1e293b",
             button_color="#334155",
             button_hover_color="#475569",
         )
-        self.model_menu.grid(row=1, column=1, padx=(0, 8), pady=(0, 6), sticky="ew")
+        self.model_menu.grid(row=1, column=1, padx=(0, 6), pady=(0, 6), sticky="ew")
+
+        ctk.CTkLabel(
+            mode_bar,
+            text="🖥️",
+            font=self._font(12, weight="bold"),
+        ).grid(row=1, column=2, padx=(2, 4), pady=(0, 6))
+
+        monitor_values, initial_mon_label = self._build_monitor_options()
+        self.monitor_var = ctk.StringVar(value=initial_mon_label)
+        self.monitor_menu = ctk.CTkOptionMenu(
+            mode_bar,
+            values=monitor_values,
+            variable=self.monitor_var,
+            command=self._on_monitor_selected,
+            width=125,
+            height=26,
+            dynamic_resizing=False,
+            font=self._font(12),
+            dropdown_font=self._font(12),
+            fg_color="#1e293b",
+            button_color="#334155",
+            button_hover_color="#475569",
+        )
+        self.monitor_menu.grid(row=1, column=3, padx=(0, 8), pady=(0, 6), sticky="ew")
 
         # 1. Campaign / Archive restore bar
         session_bar = ctk.CTkFrame(self, corner_radius=10)
@@ -537,30 +573,52 @@ class Vic3AssistantApp(ctk.CTk):
         self.entry = ctk.CTkEntry(
             input_row,
             font=self._font(13),
-            placeholder_text="也可以直接打字提问（回车发送）...",
+            placeholder_text="打字提问或 Ctrl+V 贴图（回车发送）...",
         )
-        self.entry.grid(row=0, column=0, padx=(0, 6), sticky="ew")
+        self.entry.grid(row=0, column=0, padx=(0, 4), sticky="ew")
         self.entry.bind("<Return>", lambda _e: self._submit_text_entry())
+
+        # Bind Ctrl+V / Cmd+V / <<Paste>> on entry, inner tk.Entry, and window so pasting images works anywhere
+        inner_entry = getattr(self.entry, "_entry", None)
+        for widget in (self, self.entry, inner_entry):
+            if widget is None:
+                continue
+            for seq in ("<Control-v>", "<Control-V>", "<Command-v>", "<Command-V>", "<<Paste>>"):
+                try:
+                    widget.bind(seq, self._on_ctrl_v)
+                except Exception:
+                    pass
+
+        self.paste_btn = ctk.CTkButton(
+            input_row,
+            text="📋",
+            width=34,
+            font=self._font(13),
+            fg_color="#0f766e",
+            hover_color="#115e59",
+            command=lambda: self.paste_image_from_clipboard(show_empty_hint=True),
+        )
+        self.paste_btn.grid(row=0, column=1, padx=(0, 4))
 
         self.send_btn = ctk.CTkButton(
             input_row,
             text="发送",
-            width=64,
+            width=56,
             font=self._font(13),
             command=self._submit_text_entry,
         )
-        self.send_btn.grid(row=0, column=1, padx=(0, 4))
+        self.send_btn.grid(row=0, column=2, padx=(0, 4))
 
         self.reset_btn = ctk.CTkButton(
             input_row,
-            text="🔄 重置上下文",
-            width=96,
+            text="🔄 重置",
+            width=72,
             font=self._font(12),
             fg_color="#334155",
             hover_color="#475569",
             command=self.reset_conversation,
         )
-        self.reset_btn.grid(row=0, column=2)
+        self.reset_btn.grid(row=0, column=3)
 
     def _match_voice_preset_label(self) -> str:
         cur_engine = str(self.cfg.get("tts", {}).get("engine", "auto")).lower()
@@ -935,31 +993,106 @@ class Vic3AssistantApp(ctk.CTk):
         self.tts.interrupt()
         self.voice.toggle_manual_recording()
 
+    def _build_monitor_options(self) -> tuple[list[str], str]:
+        auto_label = "自动(游戏屏)"
+        self._monitor_label_to_choice = {auto_label: "auto"}
+        values = [auto_label]
+        selected_label = auto_label
+
+        monitors = self.capturer.list_monitors()
+        if not monitors:
+            monitors = [(1, "屏1"), (2, "屏2")]
+
+        for idx, label in monitors:
+            self._monitor_label_to_choice[label] = idx
+            values.append(label)
+            if isinstance(self._monitor_choice, int) and self._monitor_choice == idx:
+                selected_label = label
+
+        return values, selected_label
+
+    def _on_monitor_selected(self, selected_label: str) -> None:
+        choice = self._monitor_label_to_choice.get(selected_label, "auto")
+        self._monitor_choice = choice
+        self.capturer.set_monitor_index(choice)
+        save_monitor_index(self._history_root, choice)
+        self.live_hint.configure(text=f"截屏目标已切换为：{selected_label}")
+
+    def _get_app_window_center(self) -> tuple[int, int] | None:
+        try:
+            self.update_idletasks()
+            x = int(self.winfo_rootx())
+            y = int(self.winfo_rooty())
+            w = max(1, int(self.winfo_width()))
+            h = max(1, int(self.winfo_height()))
+            return (x + w // 2, y + h // 2)
+        except Exception:
+            return None
+
+    def _attach_image_preview(self, img_path: Path, header_text: str, hint_text: str) -> None:
+        self._pending_screenshot = img_path
+        with Image.open(img_path) as img:
+            thumb = img.copy()
+        thumb.thumbnail((128, 72))
+        self._thumb_photo = ctk.CTkImage(light_image=thumb, dark_image=thumb, size=thumb.size)
+        self.shot_thumb_label.configure(image=self._thumb_photo, text="")
+        self.shot_info_label.configure(text=header_text)
+        self.shot_frame.grid()
+        self.live_hint.configure(text=hint_text)
+
     def take_screenshot(self) -> None:
         try:
-            shot_path = self.capturer.capture()
+            shot_path = self.capturer.capture(app_window_center=self._get_app_window_center())
             play_cue("screenshot", self._beep_enabled, volume=self._cue_volume)
-            self._pending_screenshot = shot_path
-
-            with Image.open(shot_path) as img:
-                thumb = img.copy()
-            thumb.thumbnail((128, 72))
-            self._thumb_photo = ctk.CTkImage(light_image=thumb, dark_image=thumb, size=thumb.size)
-            self.shot_thumb_label.configure(image=self._thumb_photo, text="")
             ts = datetime.now().strftime("%H:%M:%S")
-            self.shot_info_label.configure(
-                text=f"📸 已截取主屏 ({ts})\n将自动附带到你的下一次提问"
+            mon_tag = self.capturer.last_captured_label or "游戏屏"
+            self._attach_image_preview(
+                shot_path,
+                header_text=f"📸 已截取 {mon_tag} ({ts})\n将自动附带到你的下一次提问（可直接回车分析）",
+                hint_text=f"截图已保存（{mon_tag}）：{shot_path.name}",
             )
-            self.shot_frame.grid()
-            self.live_hint.configure(text=f"主屏截图已保存：{shot_path.name}")
         except Exception as exc:
             play_cue("error", self._beep_enabled, volume=self._cue_volume)
             self._append_system(f"截图失败：{exc}")
 
+    def paste_image_from_clipboard(self, show_empty_hint: bool = False) -> bool:
+        """Read an image from OS clipboard (Win+Shift+S / Copy Image / copied file) and attach it."""
+        now = datetime.now().timestamp()
+        last_ts = getattr(self, "_last_paste_ts", 0.0)
+        if (now - last_ts) < 0.25:
+            return True
+        try:
+            result = self.capturer.save_clipboard_image()
+        except Exception as exc:
+            if show_empty_hint:
+                self.live_hint.configure(text=f"读取剪贴板图片失败：{exc}")
+            return False
+
+        if result is None:
+            if show_empty_hint:
+                self.live_hint.configure(text="剪贴板里没有图片（先用 Win+Shift+S 截图或复制图片再粘贴）。")
+            return False
+
+        self._last_paste_ts = now
+        saved_path, (orig_w, orig_h) = result
+        play_cue("screenshot", self._beep_enabled, volume=self._cue_volume)
+        ts = datetime.now().strftime("%H:%M:%S")
+        self._attach_image_preview(
+            saved_path,
+            header_text=f"📋 已粘贴图片 {orig_w}×{orig_h} ({ts})\n打字/语音提问，或直接按回车分析图片",
+            hint_text=f"已从剪贴板贴图：{saved_path.name}（可直接回车或补充文字提问）",
+        )
+        return True
+
+    def _on_ctrl_v(self, _event: Any = None) -> str | None:
+        if self.paste_image_from_clipboard(show_empty_hint=False):
+            return "break"
+        return None
+
     def clear_screenshot(self) -> None:
         self._pending_screenshot = None
         self.shot_frame.grid_remove()
-        self.live_hint.configure(text="已清除待发送截图。")
+        self.live_hint.configure(text="已清除待发送图片。")
 
     def toggle_listen(self) -> None:
         new_paused = not self.voice.paused
@@ -1000,9 +1133,13 @@ class Vic3AssistantApp(ctk.CTk):
         self._append_system(f"已重置 {self._model_short_name()} 内存上下文（本地存档记录保留）。")
 
     def _submit_text_entry(self) -> None:
-        text = self.entry.get().strip()
-        if not text or self._busy:
+        if self._busy:
             return
+        text = self.entry.get().strip()
+        if not text:
+            if self._pending_screenshot is None:
+                return
+            text = "请帮我看看这张截图，用大白话告诉我现在要注意什么、下一步怎么操作。"
         self.tts.interrupt()
         self.entry.delete(0, "end")
         self._send_to_helium(text)

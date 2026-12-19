@@ -127,7 +127,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "ui_load_messages": 50,
     },
     "screenshot": {
-        "monitor_index": 1,
+        "monitor_index": "auto",
         "save_dir": "screenshots",
         "max_width": 1440,
         "format": "jpeg",
