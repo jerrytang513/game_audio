@@ -106,7 +106,7 @@ class Vic3AssistantApp(ctk.CTk):
         self.history = HistoryStore(self.current_profile.history_dir)
         self.router = KnowledgeRouter(self.current_profile.knowledge_dir)
 
-        tts_enabled = bool(tts_cfg.get("enabled", ui_cfg.get("tts_enabled", True)))
+        tts_enabled = bool(tts_cfg.get("enabled", ui_cfg.get("tts_enabled", False)))
         self.tts = VoiceSpeaker(
             enabled=tts_enabled,
             tts_cfg=tts_cfg,

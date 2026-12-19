@@ -107,7 +107,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "max_record_seconds": 30,
     },
     "tts": {
-        "enabled": True,
+        "enabled": False,
         "engine": "auto",
         "voice": "zh-CN-XiaoxiaoNeural",
         "rate": "+10%",
@@ -139,7 +139,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "window_width": 480,
         "window_height": 820,
         "always_on_top": False,
-        "tts_enabled": True,
+        "tts_enabled": False,
         "font_size": 14,
     },
 }

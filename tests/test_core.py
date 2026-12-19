@@ -1364,6 +1364,8 @@ class TestConfigAndModuleIntegrity(unittest.TestCase):
         self.assertEqual(cfg["screenshot"]["max_width"], 1440)
         self.assertEqual(cfg["screenshot"]["format"], "jpeg")
         self.assertEqual(cfg["screenshot"]["quality"], 80)
+        self.assertIs(cfg["tts"]["enabled"], False)
+        self.assertIs(cfg["ui"]["tts_enabled"], False)
         self.assertEqual(cfg["tts"]["engine"], "auto")
 
         with tempfile.TemporaryDirectory() as tmp:

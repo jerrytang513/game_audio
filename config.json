@@ -65,7 +65,7 @@
     "max_record_seconds": 30
   },
   "tts": {
-    "enabled": true,
+    "enabled": false,
     "engine": "auto",
     "voice": "zh-CN-XiaoxiaoNeural",
     "rate": "+10%",
@@ -97,7 +97,7 @@
     "window_width": 480,
     "window_height": 820,
     "always_on_top": false,
-    "tts_enabled": true,
+    "tts_enabled": false,
     "font_size": 14
   }
 }
