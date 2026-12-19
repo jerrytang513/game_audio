@@ -23,14 +23,19 @@ from .game_profiles import (
     load_last_active_game,
     load_saved_model_selection,
     load_saved_monitor_index,
+    load_saved_overlay_anchor,
+    load_saved_overlay_enabled,
     match_model_preset_label,
     save_last_active_game,
     save_model_selection,
     save_monitor_index,
+    save_overlay_anchor,
+    save_overlay_enabled,
 )
 from .history_store import HistoryStore, extract_campaign_setup_candidate
 from .hotkeys import GlobalHotkeyManager, format_hotkey_label
 from .knowledge_router import KnowledgeRouter
+from .overlay_tray import InGameOverlayTray
 from .screen_capture import ScreenCapturer
 from .voice_engine import VoiceListener
 
@@ -61,6 +66,7 @@ class Vic3AssistantApp(ctk.CTk):
         shot_cfg = cfg["screenshot"]
         hist_cfg = cfg.get("history", {})
         hk_cfg = cfg["hotkeys"]
+        overlay_cfg = cfg.get("overlay", {})
 
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
@@ -120,6 +126,7 @@ class Vic3AssistantApp(ctk.CTk):
         self._rec_hk_label = format_hotkey_label(str(hk_cfg.get("toggle_record", "`")))
         self._shot_hk_label = format_hotkey_label(str(hk_cfg.get("take_screenshot", "ctrl+f10")))
         self._listen_hk_label = format_hotkey_label(str(hk_cfg.get("toggle_listen", "ctrl+f8")))
+        self._overlay_hk_label = format_hotkey_label(str(hk_cfg.get("toggle_overlay", "ctrl+f9")))
 
         self._pending_screenshot: Path | None = None
         self._thumb_photo: ctk.CTkImage | None = None
@@ -138,6 +145,26 @@ class Vic3AssistantApp(ctk.CTk):
         shot_init_cfg["monitor_index"] = self._monitor_choice
         self.capturer = ScreenCapturer(shot_init_cfg, screenshots_dir)
         self._monitor_label_to_choice: dict[str, int | str] = {}
+
+        self._overlay_enabled: bool = load_saved_overlay_enabled(
+            self._history_root,
+            bool(overlay_cfg.get("enabled", True)),
+        )
+        self.overlay = InGameOverlayTray(
+            self,
+            cfg=overlay_cfg,
+            game_id=self.current_profile.game_id,
+            game_short_label=self.current_profile.short_label,
+            font_family=self._font_family,
+            rec_hotkey_label=self._rec_hk_label,
+            toggle_hotkey_label=self._overlay_hk_label,
+            get_target_monitor=lambda: self.capturer.get_target_monitor(
+                app_window_center=self._get_app_window_center()
+            ),
+            load_anchor=lambda gid: load_saved_overlay_anchor(self._history_root, gid),
+            save_anchor=lambda gid, rx, ry: save_overlay_anchor(self._history_root, gid, rx, ry),
+            enabled=self._overlay_enabled,
+        )
 
         self._restore_turns = int(hist_cfg.get("restore_turns", 3))
         self._restore_max_chars = int(hist_cfg.get("restore_max_chars", 240))
@@ -202,6 +229,7 @@ class Vic3AssistantApp(ctk.CTk):
             on_toggle_record=lambda: self._enqueue_ui(self._on_global_toggle_record),
             on_screenshot=lambda: self._enqueue_ui(self.take_screenshot),
             on_toggle_listen=lambda: self._enqueue_ui(self.toggle_listen),
+            on_toggle_overlay=lambda: self._enqueue_ui(self.toggle_overlay_visibility),
             on_status=self._on_status_message,
         )
 
@@ -531,40 +559,60 @@ class Vic3AssistantApp(ctk.CTk):
         )
         self.listen_btn.grid(row=0, column=2, padx=(4, 8), pady=(8, 4), sticky="ew")
 
+        opts_row = ctk.CTkFrame(controls, fg_color="transparent")
+        opts_row.grid(row=1, column=0, columnspan=3, padx=8, pady=4, sticky="ew")
+        opts_row.grid_columnconfigure((0, 1, 2), weight=1)
+        opts_row.grid_columnconfigure(3, weight=1)
+
+        self.overlay_btn = ctk.CTkButton(
+            opts_row,
+            text="🪟 浮窗: 开" if self._overlay_enabled else "🪟 浮窗: 关",
+            width=86,
+            font=self._font(12),
+            fg_color="#0f766e" if self._overlay_enabled else "#334155",
+            hover_color="#115e59" if self._overlay_enabled else "#475569",
+            command=self.toggle_overlay_enabled,
+        )
+        self.overlay_btn.grid(row=0, column=0, padx=(0, 4), sticky="ew")
+
+        self.topmost_btn = ctk.CTkButton(
+            opts_row,
+            text="📌 置顶: 开" if self._always_on_top else "📌 置顶: 关",
+            width=84,
+            font=self._font(12),
+            fg_color="#334155",
+            hover_color="#475569",
+            command=self.toggle_topmost,
+        )
+        self.topmost_btn.grid(row=0, column=1, padx=(0, 4), sticky="ew")
+
         self.tts_btn = ctk.CTkButton(
-            controls,
+            opts_row,
             text="🔊 播报: 开" if self.tts.enabled else "🔇 播报: 关",
+            width=84,
             font=self._font(12),
             fg_color="#1d4ed8" if self.tts.enabled else "#334155",
             hover_color="#1e40af" if self.tts.enabled else "#475569",
             command=self.toggle_tts,
         )
-        self.tts_btn.grid(row=1, column=0, padx=(8, 4), pady=4, sticky="ew")
+        self.tts_btn.grid(row=0, column=2, padx=(0, 4), sticky="ew")
 
         initial_label = self._match_voice_preset_label()
         self.voice_preset_var = ctk.StringVar(value=initial_label)
         self.voice_menu = ctk.CTkOptionMenu(
-            controls,
+            opts_row,
             values=[p[0] for p in VOICE_PRESETS],
             variable=self.voice_preset_var,
             command=self._on_voice_preset_changed,
+            width=106,
+            dynamic_resizing=False,
             font=self._font(12),
             dropdown_font=self._font(12),
             fg_color="#334155",
             button_color="#475569",
             button_hover_color="#64748b",
         )
-        self.voice_menu.grid(row=1, column=1, padx=4, pady=4, sticky="ew")
-
-        self.topmost_btn = ctk.CTkButton(
-            controls,
-            text="📌 置顶: 开" if self._always_on_top else "📌 置顶: 关",
-            font=self._font(12),
-            fg_color="#334155",
-            hover_color="#475569",
-            command=self.toggle_topmost,
-        )
-        self.topmost_btn.grid(row=1, column=2, padx=(4, 8), pady=4, sticky="ew")
+        self.voice_menu.grid(row=0, column=3, sticky="ew")
 
         input_row = ctk.CTkFrame(controls, fg_color="transparent")
         input_row.grid(row=2, column=0, columnspan=3, padx=8, pady=(4, 8), sticky="ew")
@@ -692,6 +740,8 @@ class Vic3AssistantApp(ctk.CTk):
         self.current_profile = self.profiles[game_id]
         save_last_active_game(self._history_root, game_id)
         self._update_window_title()
+        self.overlay.hide()
+        self.overlay.set_game_profile(self.current_profile.game_id, self.current_profile.short_label)
 
         self.router = KnowledgeRouter(self.current_profile.knowledge_dir)
         self.history = HistoryStore(self.current_profile.history_dir)
@@ -769,6 +819,10 @@ class Vic3AssistantApp(ctk.CTk):
         saved_setup = self.history.get_campaign_setup()
         self._refresh_setup_label(saved_setup)
         self._last_qa = self.history.get_last_turn()
+        if self._last_qa:
+            self.overlay.set_last_qa(self._last_qa[0], self._last_qa[1])
+        else:
+            self.overlay.set_last_qa("", "")
         deep_cnt = len(self.router.list_deep_guides())
 
         if messages:
@@ -883,7 +937,7 @@ class Vic3AssistantApp(ctk.CTk):
     # ---- Callbacks from background threads -> main thread via Queue ----
 
     def _on_mic_level(self, level: float) -> None:
-        self._enqueue_ui(lambda lv=level: self.mic_bar.set(lv))
+        self._enqueue_ui(lambda lv=level: (self.mic_bar.set(lv), self.overlay.update_mic_level(lv)))
 
     def _on_status_message(self, msg: str) -> None:
         self._enqueue_ui(lambda m=msg: self.live_hint.configure(text=m))
@@ -940,6 +994,7 @@ class Vic3AssistantApp(ctk.CTk):
             hover_color="#b91c1c",
         )
         self.live_hint.configure(text="请说出你的问题（中途可说「截图」拍主屏）...")
+        self.overlay.show_recording(has_screenshot=self._pending_screenshot is not None)
 
     def _ui_transcribing(self) -> None:
         self.record_btn.configure(
@@ -950,6 +1005,7 @@ class Vic3AssistantApp(ctk.CTk):
         self.mic_bar.set(0.0)
         self._set_status_badge("🟣 正在高精度识别语音 (Whisper)...", "#c084fc")
         self.live_hint.configure(text="正在用 Whisper 高精度转写刚才的提问...")
+        self.overlay.show_transcribing()
 
     def _ui_recording_cancelled(self) -> None:
         self.record_btn.configure(
@@ -959,6 +1015,7 @@ class Vic3AssistantApp(ctk.CTk):
         )
         self._restore_idle_badge()
         self.live_hint.configure(text="录音已取消。")
+        self.overlay.show_cancelled("录音已取消")
 
     def _ui_recording_stopped(self, transcript: str) -> None:
         self.record_btn.configure(
@@ -971,6 +1028,7 @@ class Vic3AssistantApp(ctk.CTk):
         question = transcript.strip()
         if not question:
             self.live_hint.configure(text="没有识别到有效提问内容，已取消。")
+            self.overlay.show_cancelled("未识别到提问")
             return
         self._send_to_helium(question)
 
@@ -1016,7 +1074,9 @@ class Vic3AssistantApp(ctk.CTk):
         self._monitor_choice = choice
         self.capturer.set_monitor_index(choice)
         save_monitor_index(self._history_root, choice)
-        self.live_hint.configure(text=f"截屏目标已切换为：{selected_label}")
+        self.live_hint.configure(text=f"截屏与游戏浮窗目标已切换为：{selected_label}")
+        if self.overlay.is_visible:
+            self.overlay.set_game_profile(self.current_profile.game_id, self.current_profile.short_label)
 
     def _get_app_window_center(self) -> tuple[int, int] | None:
         try:
@@ -1041,8 +1101,13 @@ class Vic3AssistantApp(ctk.CTk):
         self.live_hint.configure(text=hint_text)
 
     def take_screenshot(self) -> None:
+        was_overlay_hidden = False
         try:
-            shot_path = self.capturer.capture(app_window_center=self._get_app_window_center())
+            was_overlay_hidden = self.overlay.before_screenshot()
+            try:
+                shot_path = self.capturer.capture(app_window_center=self._get_app_window_center())
+            finally:
+                self.overlay.after_screenshot(was_overlay_hidden)
             play_cue("screenshot", self._beep_enabled, volume=self._cue_volume)
             ts = datetime.now().strftime("%H:%M:%S")
             mon_tag = self.capturer.last_captured_label or "游戏屏"
@@ -1051,6 +1116,7 @@ class Vic3AssistantApp(ctk.CTk):
                 header_text=f"📸 已截取 {mon_tag} ({ts})\n将自动附带到你的下一次提问（可直接回车分析）",
                 hint_text=f"截图已保存（{mon_tag}）：{shot_path.name}",
             )
+            self.overlay.show_screenshot_toast("主屏" if "主屏" in mon_tag else "游戏屏")
         except Exception as exc:
             play_cue("error", self._beep_enabled, volume=self._cue_volume)
             self._append_system(f"截图失败：{exc}")
@@ -1103,6 +1169,28 @@ class Vic3AssistantApp(ctk.CTk):
             self.listen_btn.configure(text=f"⏸️ 暂停 ({self._listen_hk_label})")
         self._restore_idle_badge()
 
+    def toggle_overlay_enabled(self) -> None:
+        self._overlay_enabled = not self._overlay_enabled
+        save_overlay_enabled(self._history_root, self._overlay_enabled)
+        self.overlay.set_enabled(self._overlay_enabled)
+        self.overlay_btn.configure(
+            text="🪟 浮窗: 开" if self._overlay_enabled else "🪟 浮窗: 关",
+            fg_color="#0f766e" if self._overlay_enabled else "#334155",
+            hover_color="#115e59" if self._overlay_enabled else "#475569",
+        )
+        if self._overlay_enabled:
+            self.live_hint.configure(
+                text=f"已开启游戏内下拉浮窗（需游戏无边框窗口，按 {self._overlay_hk_label} 随时呼出/收起，双击标题栏复位）。"
+            )
+        else:
+            self.live_hint.configure(text="已关闭游戏内下拉浮窗（仅在副屏主窗口显示）。")
+
+    def toggle_overlay_visibility(self) -> None:
+        if not self._overlay_enabled:
+            self.live_hint.configure(text="游戏内浮窗当前已关闭，点「🪟 浮窗」开启后再按热键呼出。")
+            return
+        self.overlay.toggle_visibility()
+
     def toggle_tts(self) -> None:
         new_state = not self.tts.enabled
         self.tts.set_enabled(new_state)
@@ -1130,6 +1218,7 @@ class Vic3AssistantApp(ctk.CTk):
         self.tts.interrupt()
         threading.Thread(target=self.agy.reset, daemon=True).start()
         self.clear_screenshot()
+        self.overlay.hide()
         self._append_system(f"已重置 {self._model_short_name()} 内存上下文（本地存档记录保留）。")
 
     def _submit_text_entry(self) -> None:
@@ -1189,6 +1278,7 @@ class Vic3AssistantApp(ctk.CTk):
         self.live_hint.configure(
             text=f"正在请求 Antigravity {model_label} ({self._active_effort})..."
         )
+        self.overlay.show_thinking(question, model_short=model_label)
 
         def _worker() -> None:
             streamed_any = False
@@ -1196,7 +1286,12 @@ class Vic3AssistantApp(ctk.CTk):
             def _on_delta(delta: str) -> None:
                 nonlocal streamed_any
                 streamed_any = True
-                self._enqueue_ui(lambda d=delta: self._insert_chat(d, tag="ai_body"))
+                self._enqueue_ui(
+                    lambda d=delta: (
+                        self._insert_chat(d, tag="ai_body"),
+                        self.overlay.append_reply_delta(d),
+                    )
+                )
 
             try:
                 final_reply = self.agy.ask(
@@ -1227,6 +1322,7 @@ class Vic3AssistantApp(ctk.CTk):
         self._insert_chat("\n\n", tag="ai_body")
         self._busy = False
         self._last_qa = (question, reply)
+        self.overlay.finish_reply(question, reply, streamed_any)
 
         try:
             self.history.append_turn(
@@ -1245,11 +1341,13 @@ class Vic3AssistantApp(ctk.CTk):
     def _on_helium_error(self, err_msg: str) -> None:
         self._insert_chat(f"⚠ {err_msg}\n\n", tag="err_msg")
         self._busy = False
+        self.overlay.show_error(err_msg)
         self._restore_idle_badge()
         self.live_hint.configure(text="请求出错，详情见 logs/agy_raw.log。")
 
     def _on_close(self) -> None:
         self._closing = True
+        self.overlay.destroy_tray()
         self.voice.stop()
         self.hotkeys.stop()
         self.tts.stop()

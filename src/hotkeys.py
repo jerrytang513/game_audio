@@ -85,6 +85,29 @@ def normalize_hotkey(raw: str) -> str:
     return "+".join(normalized)
 
 
+def parse_grave_combo(raw: str) -> frozenset[str] | None:
+    """Return required modifier set if `raw` targets the key below Esc (e.g. '`' or 'alt+`'), else None."""
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return None
+    if is_grave_binding(cleaned):
+        return frozenset()
+    parts = [p.strip().lower().strip("<>") for p in cleaned.split("+") if p.strip()]
+    if not parts or not is_grave_binding(parts[-1]):
+        return None
+    mods: set[str] = set()
+    for part in parts[:-1]:
+        if part in ("ctrl", "ctrl_l", "ctrl_r"):
+            mods.add("ctrl")
+        elif part in ("alt", "alt_l", "alt_r", "alt_gr"):
+            mods.add("alt")
+        elif part in ("cmd", "cmd_l", "cmd_r", "win", "super"):
+            mods.add("cmd")
+        else:
+            return None
+    return frozenset(mods)
+
+
 class GlobalHotkeyManager:
     """Registers global hotkeys via pynput, using VK_OEM_3 (192) for IME-safe `/· key matching."""
 
@@ -94,12 +117,14 @@ class GlobalHotkeyManager:
         on_toggle_record: Callable[[], None],
         on_screenshot: Callable[[], None],
         on_toggle_listen: Callable[[], None],
+        on_toggle_overlay: Callable[[], None] | None = None,
         on_status: Callable[[str], None] | None = None,
     ) -> None:
         self.cfg = hotkeys_cfg
         self.on_toggle_record = on_toggle_record
         self.on_screenshot = on_screenshot
         self.on_toggle_listen = on_toggle_listen
+        self.on_toggle_overlay = on_toggle_overlay
         self.on_status = on_status or (lambda _m: None)
         self._hotkey_listener: Any = None
         self._grave_listener: Any = None
@@ -126,21 +151,23 @@ class GlobalHotkeyManager:
             from pynput import keyboard
 
             combo_mapping: dict[str, Callable[[], None]] = {}
-            grave_callback: Callable[[], None] | None = None
+            grave_bindings: dict[frozenset[str], Callable[[], None]] = {}
 
-            entries = [
+            entries: list[tuple[Any, Callable[[], None] | None]] = [
                 (self.cfg.get("toggle_record"), self.on_toggle_record),
                 (self.cfg.get("take_screenshot"), self.on_screenshot),
                 (self.cfg.get("toggle_listen"), self.on_toggle_listen),
+                (self.cfg.get("toggle_overlay"), self.on_toggle_overlay),
             ]
             for raw_key, cb in entries:
-                if not raw_key:
+                if not raw_key or cb is None:
                     continue
                 key_str = str(raw_key).strip()
                 if not key_str:
                     continue
-                if is_grave_binding(key_str):
-                    grave_callback = cb
+                grave_mods = parse_grave_combo(key_str)
+                if grave_mods is not None:
+                    grave_bindings[grave_mods] = cb
                 else:
                     combo_mapping[normalize_hotkey(key_str)] = cb
 
@@ -148,9 +175,7 @@ class GlobalHotkeyManager:
                 self._hotkey_listener = keyboard.GlobalHotKeys(combo_mapping)
                 self._hotkey_listener.start()
 
-            if grave_callback is not None:
-                cb_ref = grave_callback
-
+            if grave_bindings:
                 def _on_press(key: Any) -> None:
                     mod = self._modifier_name(key)
                     if mod:
@@ -158,12 +183,14 @@ class GlobalHotkeyManager:
                         return
                     vk = getattr(key, "vk", None)
                     char = getattr(key, "char", None)
-                    if is_grave_key(vk=vk, char=char) and not self._held_modifiers:
-                        now = time.monotonic()
-                        if not self._grave_down and (now - self._last_grave_ts) >= 0.18:
-                            self._grave_down = True
-                            self._last_grave_ts = now
-                            cb_ref()
+                    if is_grave_key(vk=vk, char=char):
+                        cb_ref = grave_bindings.get(frozenset(self._held_modifiers))
+                        if cb_ref is not None:
+                            now = time.monotonic()
+                            if not self._grave_down and (now - self._last_grave_ts) >= 0.18:
+                                self._grave_down = True
+                                self._last_grave_ts = now
+                                cb_ref()
 
                 def _on_release(key: Any) -> None:
                     mod = self._modifier_name(key)

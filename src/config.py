@@ -138,6 +138,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "toggle_record": "`",
         "take_screenshot": "ctrl+f10",
         "toggle_listen": "ctrl+f8",
+        "toggle_overlay": "ctrl+f9",
+    },
+    "overlay": {
+        "enabled": True,
+        "alpha": 0.9,
+        "pinned_alpha": 0.82,
+        "width_dp": 460,
+        "auto_hide_min_seconds": 10.0,
+        "auto_hide_max_seconds": 24.0,
+        "exclude_from_capture": True,
     },
     "ui": {
         "window_width": 480,

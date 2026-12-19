@@ -124,6 +124,31 @@ class ScreenCapturer:
         except Exception:
             return []
 
+    def get_target_monitor(
+        self,
+        app_window_center: tuple[int, int] | None = None,
+    ) -> dict[str, int] | None:
+        """Return the physical bounding box dict of the currently selected gaming monitor."""
+        try:
+            import mss
+
+            with mss.mss() as sct:
+                monitors = list(sct.monitors)
+                idx = select_monitor_index(
+                    monitors,
+                    monitor_index=self.monitor_index,
+                    app_window_center=app_window_center,
+                )
+                mon = monitors[idx]
+                return {
+                    "left": int(mon.get("left", 0)),
+                    "top": int(mon.get("top", 0)),
+                    "width": int(mon.get("width", 1920)),
+                    "height": int(mon.get("height", 1080)),
+                }
+        except Exception:
+            return None
+
     @staticmethod
     def _flatten_to_rgb(img: Image.Image) -> Image.Image:
         if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):

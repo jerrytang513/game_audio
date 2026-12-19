@@ -215,3 +215,56 @@ def save_monitor_index(history_root: Path, monitor_index: int | str) -> None:
         else "auto"
     )
     _save_app_state(history_root, {"monitor_index": val})
+
+
+def load_saved_overlay_enabled(history_root: Path, default_enabled: bool = True) -> bool:
+    """Restore persisted in-game overlay toggle from `app_state.json`."""
+    data = _load_app_state(history_root)
+    raw = data.get("overlay_enabled")
+    if isinstance(raw, bool):
+        return raw
+    return bool(default_enabled)
+
+
+def save_overlay_enabled(history_root: Path, enabled: bool) -> None:
+    """Atomically persist in-game overlay enabled state."""
+    _save_app_state(history_root, {"overlay_enabled": bool(enabled)})
+
+
+def load_saved_overlay_anchor(
+    history_root: Path,
+    game_id: str,
+) -> tuple[float, float] | None:
+    """Restore per-game relative overlay anchor `(rx, ry)`, or None to use game default."""
+    data = _load_app_state(history_root)
+    anchors = data.get("overlay_anchors")
+    if not isinstance(anchors, dict):
+        return None
+    entry = anchors.get(game_id)
+    if isinstance(entry, (list, tuple)) and len(entry) == 2:
+        try:
+            rx = float(entry[0])
+            ry = float(entry[1])
+            if 0.0 <= rx <= 1.0 and 0.0 <= ry <= 1.0:
+                return (rx, ry)
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def save_overlay_anchor(
+    history_root: Path,
+    game_id: str,
+    rx: float | None,
+    ry: float | None,
+) -> None:
+    """Persist (or clear when None) per-game relative overlay anchor in `app_state.json`."""
+    data = _load_app_state(history_root)
+    anchors = data.get("overlay_anchors")
+    updated = dict(anchors) if isinstance(anchors, dict) else {}
+    if rx is None or ry is None:
+        updated.pop(game_id, None)
+    else:
+        updated[game_id] = [round(float(rx), 4), round(float(ry), 4)]
+    _save_app_state(history_root, {"overlay_anchors": updated})
+

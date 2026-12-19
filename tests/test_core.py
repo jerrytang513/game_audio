@@ -70,10 +70,14 @@ from src.game_profiles import (
     load_last_active_game,
     load_saved_model_selection,
     load_saved_monitor_index,
+    load_saved_overlay_anchor,
+    load_saved_overlay_enabled,
     match_model_preset_label,
     save_last_active_game,
     save_model_selection,
     save_monitor_index,
+    save_overlay_anchor,
+    save_overlay_enabled,
 )
 from src.history_store import HistoryStore, extract_campaign_setup_candidate
 from src.hotkeys import (
@@ -82,8 +86,25 @@ from src.hotkeys import (
     is_grave_binding,
     is_grave_key,
     normalize_hotkey,
+    parse_grave_combo,
 )
 from src.knowledge_router import KnowledgeRouter, sanitize_filename
+from src.overlay_tray import (
+    STATE_HIDDEN,
+    STATE_PINNED,
+    STATE_READING,
+    STATE_RECORDING,
+    STATE_STREAMING,
+    STATE_THINKING,
+    STATE_TOAST_SHOT,
+    STATE_TRANSCRIBING,
+    InGameOverlayTray,
+    choose_card_height_dp,
+    compute_auto_hide_seconds,
+    compute_relative_anchor,
+    compute_slide_start_y,
+    compute_tray_geometry,
+)
 from src.screen_capture import (
     ScreenCapturer,
     describe_monitors,
@@ -95,6 +116,7 @@ from src.voice_engine import (
     VoiceListener,
     clean_whisper_transcript,
 )
+from src import win32_overlay
 
 
 # =============================================================================
@@ -1561,6 +1583,10 @@ class TestConfigAndModuleIntegrity(unittest.TestCase):
         self.assertEqual(cfg["voice"]["whisper_compute_type"], "int8")
         self.assertEqual(cfg["voice"]["cue_volume"], 0.18)
         self.assertEqual(cfg["hotkeys"]["toggle_record"], "`")
+        self.assertEqual(cfg["hotkeys"]["toggle_overlay"], "ctrl+f9")
+        self.assertIs(cfg["overlay"]["enabled"], True)
+        self.assertIs(cfg["overlay"]["exclude_from_capture"], True)
+        self.assertEqual(cfg["overlay"]["width_dp"], 460)
         self.assertEqual(cfg["screenshot"]["monitor_index"], "auto")
         self.assertEqual(cfg["screenshot"]["max_width"], 1440)
         self.assertEqual(cfg["screenshot"]["format"], "jpeg")
@@ -1926,6 +1952,259 @@ class TestThreeTierGuidesSetupAndAutoCache(unittest.TestCase):
                 r2 = client.ask("冷门秘鲁玻利维亚怎么破局")
                 self.assertEqual(r2, "setup=True;idx=True;cached=True")
                 self.assertFalse(client.last_turn_used_web)
+
+
+class TestInGameOverlayTray(unittest.TestCase):
+    """Tests for Win32 overlay safety guards, game-specific safe anchors, persistence, hotkeys, and state machine."""
+
+    def test_win32_overlay_noop_and_build_19041_capture_exclusion_guard(self) -> None:
+        # On non-Windows (Linux CI), every helper safely degrades without raising
+        self.assertFalse(win32_overlay.is_windows())
+        self.assertEqual(win32_overlay.get_windows_build(), 0)
+        self.assertFalse(win32_overlay.apply_overlay_styles(12345, click_through=True))
+        self.assertFalse(win32_overlay.set_click_through(12345, True))
+        self.assertFalse(win32_overlay.set_window_alpha(12345, 0.9))
+        self.assertFalse(win32_overlay.set_exclude_from_capture(12345, True))
+        self.assertFalse(win32_overlay.apply_win11_rounded_corners(12345))
+        self.assertEqual(win32_overlay.get_monitor_dpi_scale(100, 100), 1.0)
+        self.assertIsNone(win32_overlay.get_cursor_pos())
+
+        # CRITICAL: Build < 19041 must refuse WDA_EXCLUDEFROMCAPTURE so Win10 1909 never gets a black box
+        fake_user32 = MagicMock()
+        fake_user32.SetWindowDisplayAffinity.return_value = 1
+        with patch.object(win32_overlay, "is_windows", return_value=True), patch.object(
+            win32_overlay, "get_windows_build", return_value=18363
+        ), patch.object(win32_overlay, "_get_user32", return_value=fake_user32):
+            self.assertFalse(win32_overlay.set_exclude_from_capture(999, True))
+            fake_user32.SetWindowDisplayAffinity.assert_not_called()
+
+        # Build >= 19041 calls SetWindowDisplayAffinity with WDA_EXCLUDEFROMCAPTURE (0x11)
+        with patch.object(win32_overlay, "is_windows", return_value=True), patch.object(
+            win32_overlay, "get_windows_build", return_value=22631
+        ), patch.object(win32_overlay, "_get_user32", return_value=fake_user32):
+            self.assertTrue(win32_overlay.set_exclude_from_capture(999, True))
+            fake_user32.SetWindowDisplayAffinity.assert_called_once()
+            call_args = fake_user32.SetWindowDisplayAffinity.call_args[0]
+            self.assertEqual(call_args[1], win32_overlay.WDA_EXCLUDEFROMCAPTURE)
+
+    def test_overlay_geometry_dpi_negative_coords_tiers_and_countdown(self) -> None:
+        mon_1080 = {"left": 0, "top": 0, "width": 1920, "height": 1080}
+        x_v, y_v, w_v, h_v = compute_tray_geometry(mon_1080, "vic3", 460, 160, dpi_scale=1.0)
+        self.assertEqual((x_v, y_v, w_v, h_v), (730, 58, 460, 160))
+
+        _x_s, y_s, _w_s, _h_s = compute_tray_geometry(mon_1080, "stellaris", 460, 160, dpi_scale=1.0)
+        self.assertEqual(y_s, 46)
+
+        _x_c, y_c, _w_c, _h_c = compute_tray_geometry(mon_1080, "civ6", 460, 160, dpi_scale=1.0)
+        self.assertEqual(y_c, 12)
+
+        # Slide-in Y must never overflow above monitor["top"] into a stacked monitor
+        self.assertEqual(compute_slide_start_y(0, 12, dpi_scale=1.0, slide_dp=16), 2)
+        self.assertEqual(compute_slide_start_y(1080, 1092, dpi_scale=1.5, slide_dp=16), 1082)
+        self.assertEqual(compute_slide_start_y(0, 58, dpi_scale=1.0, slide_dp=16), 42)
+
+        # Negative X coordinate secondary/left monitor with 1.25x DPI scaling
+        mon_left_2k = {"left": -2560, "top": 0, "width": 2560, "height": 1440}
+        xl, yl, wl, hl = compute_tray_geometry(mon_left_2k, "vic3", 460, 160, dpi_scale=1.25)
+        self.assertEqual(wl, 575)
+        self.assertEqual(hl, 200)
+        self.assertEqual(yl, round(58 * 1.25))
+        self.assertTrue(-2560 < xl < -1000)
+
+        # Relative drag anchor round-trip survives across coordinates
+        rx, ry = compute_relative_anchor(mon_left_2k, -1800, 360, wl)
+        xr, yr, _wr, _hr = compute_tray_geometry(
+            mon_left_2k, "vic3", 460, 160, dpi_scale=1.25, saved_anchor=(rx, ry)
+        )
+        self.assertAlmostEqual(xr, -1800, delta=2)
+        self.assertAlmostEqual(yr, 360, delta=2)
+
+        # 3-tier discrete heights + monotonic streaming guard
+        self.assertEqual(choose_card_height_dp(2), 160)
+        self.assertEqual(choose_card_height_dp(6), 240)
+        self.assertEqual(choose_card_height_dp(12), 310)
+        self.assertEqual(choose_card_height_dp(2, current_height_dp=240), 240)
+
+        # Dynamic auto-hide dwell seconds bounded cleanly
+        self.assertEqual(compute_auto_hide_seconds("短答"), 10.0)
+        self.assertGreater(compute_auto_hide_seconds("一" * 150), 15.0)
+        self.assertEqual(compute_auto_hide_seconds("长" * 400), 24.0)
+
+    def test_overlay_persistence_hotkeys_target_monitor_and_state_machine(self) -> None:
+        # 1. Persistence merges cleanly without clobbering active_game / model / monitor_index
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            save_last_active_game(tmp_dir, "stellaris")
+            save_model_selection(tmp_dir, "gemini-4-neon", "medium", "high")
+            save_monitor_index(tmp_dir, 2)
+
+            self.assertTrue(load_saved_overlay_enabled(tmp_dir, True))
+            save_overlay_enabled(tmp_dir, False)
+            self.assertFalse(load_saved_overlay_enabled(tmp_dir, True))
+
+            self.assertIsNone(load_saved_overlay_anchor(tmp_dir, "vic3"))
+            save_overlay_anchor(tmp_dir, "vic3", 0.62, 0.14)
+            self.assertEqual(load_saved_overlay_anchor(tmp_dir, "vic3"), (0.62, 0.14))
+            save_overlay_anchor(tmp_dir, "vic3", None, None)
+            self.assertIsNone(load_saved_overlay_anchor(tmp_dir, "vic3"))
+
+            self.assertEqual(load_last_active_game(tmp_dir, ["vic3", "stellaris", "civ6"], "vic3"), "stellaris")
+            self.assertEqual(load_saved_monitor_index(tmp_dir, "auto"), 2)
+
+            # 2. ScreenCapturer.get_target_monitor selects gaming monitor via mocked mss
+            fake_monitors = [
+                {"left": -1920, "top": 0, "width": 4480, "height": 1440},
+                {"left": -1920, "top": 0, "width": 1920, "height": 1080},
+                {"left": 0, "top": 0, "width": 2560, "height": 1440},
+            ]
+            fake_mss_mod = types.ModuleType("mss")
+
+            class _FakeMssCtx:
+                monitors = fake_monitors
+
+                def __enter__(self) -> "_FakeMssCtx":
+                    return self
+
+                def __exit__(self, *_a: object) -> None:
+                    return None
+
+            fake_mss_mod.mss = _FakeMssCtx  # type: ignore[attr-defined]
+            cap = ScreenCapturer({"monitor_index": "auto"}, save_dir=tmp_dir / "shots")
+            with patch.dict(sys.modules, {"mss": fake_mss_mod}):
+                target = cap.get_target_monitor(app_window_center=(-900, 500))
+            self.assertEqual(target, {"left": 0, "top": 0, "width": 2560, "height": 1440})
+
+        # 3. Hotkey parsing & toggle_overlay registration (ctrl+f9 AND IME-safe alt+`)
+        self.assertEqual(parse_grave_combo("`"), frozenset())
+        self.assertEqual(parse_grave_combo("alt+`"), frozenset({"alt"}))
+        self.assertIsNone(parse_grave_combo("ctrl+f9"))
+
+        overlay_calls: list[str] = []
+        rec_calls: list[str] = []
+        registered_combos: dict[str, object] = {}
+        captured_handlers: dict[str, object] = {}
+
+        class _FakeGlobalHotKeys:
+            def __init__(self, mapping: dict[str, object]) -> None:
+                registered_combos.update(mapping)
+
+            def start(self) -> None:
+                pass
+
+            def stop(self) -> None:
+                pass
+
+        class _FakeListener:
+            def __init__(self, on_press: object, on_release: object) -> None:
+                captured_handlers["on_press"] = on_press
+                captured_handlers["on_release"] = on_release
+
+            def start(self) -> None:
+                pass
+
+            def stop(self) -> None:
+                pass
+
+        fake_kb = types.SimpleNamespace(GlobalHotKeys=_FakeGlobalHotKeys, Listener=_FakeListener)
+        fake_pynput = types.ModuleType("pynput")
+        fake_pynput.keyboard = fake_kb  # type: ignore[attr-defined]
+        with patch.dict(sys.modules, {"pynput": fake_pynput, "pynput.keyboard": fake_kb}):
+            mgr1 = GlobalHotkeyManager(
+                {"toggle_record": "`", "toggle_overlay": "ctrl+f9"},
+                on_toggle_record=lambda: rec_calls.append("rec"),
+                on_screenshot=lambda: None,
+                on_toggle_listen=lambda: None,
+                on_toggle_overlay=lambda: overlay_calls.append("ov"),
+            )
+            mgr1.start()
+            self.assertIn("<ctrl>+<f9>", registered_combos)
+            mgr1.stop()
+
+            # Optional alt+` rebinding fires overlay without colliding with bare `
+            mgr2 = GlobalHotkeyManager(
+                {"toggle_record": "`", "toggle_overlay": "alt+`"},
+                on_toggle_record=lambda: rec_calls.append("rec"),
+                on_screenshot=lambda: None,
+                on_toggle_listen=lambda: None,
+                on_toggle_overlay=lambda: overlay_calls.append("alt_ov"),
+            )
+            mgr2.start()
+            on_press = captured_handlers["on_press"]
+            on_release = captured_handlers["on_release"]
+            assert callable(on_press) and callable(on_release)
+            alt_key = types.SimpleNamespace(name="alt_l")
+            grave_key = types.SimpleNamespace(vk=192, char="·")
+            on_press(alt_key)
+            on_press(grave_key)
+            on_release(grave_key)
+            on_release(alt_key)
+            self.assertEqual(overlay_calls, ["alt_ov"])
+            self.assertEqual(rec_calls, [])
+            mgr2.stop()
+
+        # 4. InGameOverlayTray full lifecycle state machine (headless via stubbed window)
+        tray = InGameOverlayTray(
+            master=None,
+            cfg={"enabled": True, "alpha": 0.9, "pinned_alpha": 0.82},
+            game_id="vic3",
+            game_short_label="维多利亚3",
+            font_family="Microsoft YaHei UI",
+            rec_hotkey_label="`/·键",
+            toggle_hotkey_label="CTRL+F9",
+            get_target_monitor=lambda: {"left": 0, "top": 0, "width": 1920, "height": 1080},
+            load_anchor=lambda _g: None,
+            save_anchor=lambda _g, _rx, _ry: None,
+            enabled=True,
+        )
+        with patch.object(tray, "_ensure_window", return_value=True), patch.object(
+            tray, "_present_geometry", side_effect=lambda **_kw: setattr(tray, "_visible", True)
+        ):
+            tray.show_screenshot_toast("主屏")
+            self.assertEqual(tray.state, STATE_TOAST_SHOT)
+            self.assertTrue(tray._click_through)
+
+            tray.show_recording(has_screenshot=True)
+            self.assertEqual(tray.state, STATE_RECORDING)
+            self.assertTrue(tray._click_through)
+
+            tray.show_transcribing()
+            self.assertEqual(tray.state, STATE_TRANSCRIBING)
+
+            tray.show_thinking("瑞典开局怎么玩", model_short="Neon")
+            self.assertEqual(tray.state, STATE_THINKING)
+
+            tray.append_reply_delta("先在斯韦阿兰建铁矿和工具厂。")
+            self.assertEqual(tray.state, STATE_STREAMING)
+            self.assertFalse(tray._click_through)
+
+            tray.finish_reply("瑞典开局怎么玩", "先在斯韦阿兰建铁矿和工具厂。", streamed_any=True)
+            self.assertEqual(tray.state, STATE_READING)
+            self.assertFalse(tray._click_through)
+
+            # Capture exclusion active -> before_screenshot is a 0ms no-op returning False
+            tray.excluded_from_capture = True
+            self.assertFalse(tray.before_screenshot())
+
+            # Pinning switches to full click-through
+            tray.pin_card()
+            self.assertEqual(tray.state, STATE_PINNED)
+            self.assertTrue(tray._click_through)
+
+            # Ctrl+F9 hides & unpins; pressing again recalls last reply in interactive READING mode
+            tray.toggle_visibility()
+            self.assertEqual(tray.state, STATE_HIDDEN)
+            self.assertFalse(tray.is_visible)
+
+            tray.toggle_visibility()
+            self.assertEqual(tray.state, STATE_READING)
+            self.assertTrue(tray.is_visible)
+            self.assertFalse(tray._click_through)
+
+            # Disabling overlay immediately hides it and blocks further popups
+            tray.set_enabled(False)
+            self.assertEqual(tray.state, STATE_HIDDEN)
+            tray.show_recording()
+            self.assertEqual(tray.state, STATE_HIDDEN)
 
 
 if __name__ == "__main__":
