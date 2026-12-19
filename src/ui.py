@@ -15,10 +15,15 @@ from .agy_client import AgyClientError, AgyStreamClient, MockAgyClient
 from .audio_feedback import VoiceSpeaker, play_cue
 from .config import resolve_path
 from .game_profiles import (
+    MODEL_PRESETS,
     GameProfile,
     build_game_profiles,
+    format_model_short_name,
     load_last_active_game,
+    load_saved_model_selection,
+    match_model_preset_label,
     save_last_active_game,
+    save_model_selection,
 )
 from .history_store import HistoryStore, extract_campaign_setup_candidate
 from .hotkeys import GlobalHotkeyManager, format_hotkey_label
@@ -74,6 +79,22 @@ class Vic3AssistantApp(ctk.CTk):
             )
         self.current_profile: GameProfile = self.profiles[active_gid]
 
+        agy_cfg = cfg["agy"]
+        default_model = str(agy_cfg.get("model", "gemini-4-neon"))
+        default_effort = str(agy_cfg.get("effort", "medium"))
+        default_deep_effort = str(agy_cfg.get("deep_effort", "high"))
+        self._active_model, self._active_effort, self._active_deep_effort = (
+            load_saved_model_selection(
+                self._history_root,
+                default_model,
+                default_effort,
+                default_deep_effort,
+            )
+        )
+        self._model_label_to_spec: dict[str, tuple[str, str, str]] = {
+            label: (m, e, de) for label, m, e, de in MODEL_PRESETS
+        }
+
         self._update_window_title()
         w = int(ui_cfg.get("window_width", 480))
         h = int(ui_cfg.get("window_height", 820))
@@ -114,19 +135,21 @@ class Vic3AssistantApp(ctk.CTk):
             on_status=self._on_status_message,
         )
 
-        profile_agy_cfg = dict(cfg["agy"])
+        profile_agy_cfg = dict(agy_cfg)
         profile_agy_cfg["system_prompt"] = self.current_profile.system_prompt
         profile_agy_cfg["knowledge_dir"] = str(self.current_profile.knowledge_dir)
         profile_agy_cfg["knowledge_path"] = str(self.current_profile.knowledge_dir)
-        if self.current_profile.model:
-            profile_agy_cfg["model"] = self.current_profile.model
-        if self.current_profile.effort:
-            profile_agy_cfg["effort"] = self.current_profile.effort
+        profile_agy_cfg["model"] = self.current_profile.model or self._active_model
+        profile_agy_cfg["effort"] = self.current_profile.effort or self._active_effort
+        profile_agy_cfg["deep_effort"] = self._active_deep_effort
 
         if mock_mode:
             self.agy: AgyStreamClient | MockAgyClient = MockAgyClient(
                 router=self.router,
                 system_prompt=self.current_profile.system_prompt,
+                model=profile_agy_cfg["model"],
+                effort=profile_agy_cfg["effort"],
+                deep_effort=profile_agy_cfg["deep_effort"],
             )
         else:
             self.agy = AgyStreamClient(
@@ -172,9 +195,14 @@ class Vic3AssistantApp(ctk.CTk):
         self.after(30, self._drain_ui_queue)
         self.after(120, self._start_background_services)
 
+    def _model_short_name(self) -> str:
+        return format_model_short_name(self._active_model)
+
     def _update_window_title(self) -> None:
         mock_tag = " [模拟模式]" if self.mock_mode else ""
-        self.title(f"策略游戏语音助手 · {self.current_profile.short_label}{mock_tag}")
+        self.title(
+            f"策略游戏语音助手 · {self.current_profile.short_label} ({self._model_short_name()}){mock_tag}"
+        )
 
     def _enqueue_ui(self, fn: Callable[[], None]) -> None:
         if not self._closing:
@@ -205,10 +233,10 @@ class Vic3AssistantApp(ctk.CTk):
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(4, weight=1)
 
-        # 0. Multi-Game Mode Selector (Victoria 3 | Stellaris | Civilization VI)
+        # 0. Multi-Game Mode Selector (Victoria 3 | Stellaris | Civilization VI) + Model/Effort switcher
         mode_bar = ctk.CTkFrame(self, corner_radius=10)
         mode_bar.grid(row=0, column=0, padx=12, pady=(10, 4), sticky="ew")
-        mode_bar.grid_columnconfigure(0, weight=1)
+        mode_bar.grid_columnconfigure(1, weight=1)
 
         mode_labels = [p.short_label for p in self.profiles.values()]
         self.mode_selector = ctk.CTkSegmentedButton(
@@ -219,7 +247,35 @@ class Vic3AssistantApp(ctk.CTk):
             height=32,
         )
         self.mode_selector.set(self.current_profile.short_label)
-        self.mode_selector.grid(row=0, column=0, padx=8, pady=6, sticky="ew")
+        self.mode_selector.grid(row=0, column=0, columnspan=2, padx=8, pady=(6, 4), sticky="ew")
+
+        ctk.CTkLabel(
+            mode_bar,
+            text="🧠 模型:",
+            font=ctk.CTkFont(size=12, weight="bold"),
+        ).grid(row=1, column=0, padx=(10, 6), pady=(0, 6))
+
+        initial_model_label = match_model_preset_label(self._active_model, self._active_effort)
+        model_values = [p[0] for p in MODEL_PRESETS]
+        if initial_model_label not in model_values:
+            model_values = [initial_model_label] + model_values
+            self._model_label_to_spec[initial_model_label] = (
+                self._active_model,
+                self._active_effort,
+                self._active_deep_effort,
+            )
+        self.model_preset_var = ctk.StringVar(value=initial_model_label)
+        self.model_menu = ctk.CTkOptionMenu(
+            mode_bar,
+            values=model_values,
+            variable=self.model_preset_var,
+            command=self._on_model_preset_changed,
+            height=26,
+            fg_color="#1e293b",
+            button_color="#334155",
+            button_hover_color="#475569",
+        )
+        self.model_menu.grid(row=1, column=1, padx=(0, 8), pady=(0, 6), sticky="ew")
 
         # 1. Campaign / Archive restore bar
         session_bar = ctk.CTkFrame(self, corner_radius=10)
@@ -455,7 +511,47 @@ class Vic3AssistantApp(ctk.CTk):
                 return label
         return VOICE_PRESETS[0][0]
 
-    # ---- Multi-Game Mode Switching ----
+    # ---- Multi-Game Mode & Model Switching ----
+
+    def _on_model_preset_changed(self, selected_label: str) -> None:
+        spec = self._model_label_to_spec.get(selected_label)
+        if not spec:
+            return
+        model_id, effort, deep_effort = spec
+        if (
+            model_id == self._active_model
+            and effort == self._active_effort
+            and deep_effort == self._active_deep_effort
+        ):
+            return
+        if self._busy:
+            self.model_preset_var.set(
+                match_model_preset_label(self._active_model, self._active_effort)
+            )
+            self.live_hint.configure(text="当前正在等待回复，请稍候再切换模型。")
+            return
+
+        self.tts.interrupt()
+        self._active_model = model_id
+        self._active_effort = effort
+        self._active_deep_effort = deep_effort
+        save_model_selection(self._history_root, model_id, effort, deep_effort)
+        self._update_window_title()
+
+        restore_ctx = self.history.build_restore_context(
+            max_turns=self._restore_turns,
+            max_chars=self._restore_max_chars,
+        )
+        self.agy.set_model_effort(
+            model_id,
+            effort,
+            deep_effort=deep_effort,
+            history_context=restore_ctx,
+        )
+        self._append_system(
+            f"已切换 AI 模型为：{selected_label}（{model_id} · effort={effort}，深度复盘={deep_effort}）。"
+        )
+        self.live_hint.configure(text=f"当前模型：{selected_label}")
 
     def _on_game_mode_selected(self, selected_label: str) -> None:
         target_gid = self._label_to_game_id.get(selected_label)
@@ -497,8 +593,9 @@ class Vic3AssistantApp(ctk.CTk):
             knowledge_dir=self.current_profile.knowledge_dir,
             history_context=restore_ctx,
             campaign_setup=saved_setup or None,
-            model=self.current_profile.model,
-            effort=self.current_profile.effort,
+            model=self.current_profile.model or self._active_model,
+            effort=self.current_profile.effort or self._active_effort,
+            deep_effort=self._active_deep_effort,
         )
         if self.current_profile.whisper_initial_prompt:
             self.voice.set_whisper_prompt(self.current_profile.whisper_initial_prompt)
@@ -569,14 +666,14 @@ class Vic3AssistantApp(ctk.CTk):
                     shot_tag = f" [附截图: {Path(shot).name}]" if shot else ""
                     self._insert_chat(f"[{ts} 你]{shot_tag}\n{text}\n\n")
                 elif role == "assistant":
-                    self._insert_chat(f"[Helium · {self.current_profile.short_label}]\n{text}\n\n")
+                    self._insert_chat(f"[AI · {self.current_profile.short_label}]\n{text}\n\n")
         else:
             if self.voice.wake_by_voice:
-                guide_line = "• 说「开始」说话，说「结束」发给 Helium；说「截图」拍主屏"
+                guide_line = "• 说「开始」说话，说「结束」发给 AI；说「截图」拍主屏"
             else:
                 guide_line = f"• 按键盘左上角 Esc 下方 {self._rec_hk_label} 开始说话，再按一次（或说「结束」）发送"
             self._append_system(
-                f"【{self.current_profile.display_name}】存档局「{active}」已就绪（{len(self.router.cards)} 张速查卡 + {deep_cnt} 篇深度战报）。\n"
+                f"【{self.current_profile.display_name}】存档局「{active}」已就绪（当前模型：{self._model_short_name()} {self._active_effort}｜{len(self.router.cards)} 张速查卡 + {deep_cnt} 篇深度战报）。\n"
                 f"{guide_line}\n"
                 f"• 开局先说「这局选XX，对手有YY」会自动锁定本局配置；录音中说「截图」或按 {self._shot_hk_label} 拍主屏"
             )
@@ -815,7 +912,7 @@ class Vic3AssistantApp(ctk.CTk):
         self.tts.interrupt()
         threading.Thread(target=self.agy.reset, daemon=True).start()
         self.clear_screenshot()
-        self._append_system("已重置 Helium 内存上下文（本地存档记录保留）。")
+        self._append_system(f"已重置 {self._model_short_name()} 内存上下文（本地存档记录保留）。")
 
     def _submit_text_entry(self) -> None:
         text = self.entry.get().strip()
@@ -825,7 +922,7 @@ class Vic3AssistantApp(ctk.CTk):
         self.entry.delete(0, "end")
         self._send_to_helium(text)
 
-    # ---- Helium Query Pipeline ----
+    # ---- AI Query Pipeline ----
 
     def _on_web_auto_cached(self, saved_path: Path) -> None:
         self._enqueue_ui(
@@ -840,8 +937,9 @@ class Vic3AssistantApp(ctk.CTk):
         )
 
     def _send_to_helium(self, question: str) -> None:
+        model_label = self._model_short_name()
         if self._busy:
-            self._append_system("Helium 正在回复上一条问题，请稍候...")
+            self._append_system(f"{model_label} 正在回复上一条问题，请稍候...")
             return
 
         # Automatically capture campaign setup when player states country/opponents/difficulty
@@ -860,10 +958,15 @@ class Vic3AssistantApp(ctk.CTk):
         ts = datetime.now().strftime("%H:%M:%S")
         shot_tag = f" [附截图: {shot_to_send.name}]" if shot_to_send else ""
         self._insert_chat(
-            f"[{ts} 你]{shot_tag}\n{question}\n\n[Helium · {self.current_profile.short_label}]\n"
+            f"[{ts} 你]{shot_tag}\n{question}\n\n[{model_label} · {self.current_profile.short_label}]\n"
         )
-        self._set_status_badge(f"🟡 Helium ({self.current_profile.short_label}) 思考中...", "#facc15")
-        self.live_hint.configure(text="正在请求 Antigravity Helium...")
+        self._set_status_badge(
+            f"🟡 {model_label} ({self.current_profile.short_label}) 思考中...",
+            "#facc15",
+        )
+        self.live_hint.configure(
+            text=f"正在请求 Antigravity {model_label} ({self._active_effort})..."
+        )
 
         def _worker() -> None:
             streamed_any = False

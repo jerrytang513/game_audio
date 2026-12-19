@@ -58,9 +58,14 @@ from src.audio_feedback import (
 )
 from src.config import APP_ROOT, DEFAULT_CONFIG, load_config, resolve_path
 from src.game_profiles import (
+    MODEL_PRESETS,
     build_game_profiles,
+    format_model_short_name,
     load_last_active_game,
+    load_saved_model_selection,
+    match_model_preset_label,
     save_last_active_game,
+    save_model_selection,
 )
 from src.history_store import HistoryStore, extract_campaign_setup_candidate
 from src.hotkeys import (
@@ -1355,8 +1360,10 @@ class TestConfigAndModuleIntegrity(unittest.TestCase):
         self.assertEqual(cfg, DEFAULT_CONFIG)
         self.assertEqual(cfg["active_game"], "vic3")
         self.assertEqual(set(cfg["games"].keys()), {"vic3", "stellaris", "civ6"})
-        self.assertEqual(cfg["agy"]["model"], "gemini-helium")
-        self.assertEqual(cfg["agy"]["effort"], "low")
+        self.assertEqual(cfg["agy"]["model"], "gemini-4-neon")
+        self.assertEqual(cfg["agy"]["effort"], "medium")
+        self.assertEqual(cfg["agy"]["deep_effort"], "high")
+        self.assertEqual(cfg["agy"]["turn_timeout_seconds"], 90)
         self.assertEqual(cfg["agy"]["knowledge_path"], "knowledge/vic3")
         self.assertIs(cfg["voice"]["wake_by_voice"], False)
         self.assertEqual(cfg["voice"]["cue_volume"], 0.18)
@@ -1380,6 +1387,65 @@ class TestConfigAndModuleIntegrity(unittest.TestCase):
             # DEFAULT_CONFIG must never be mutated
             self.assertIs(DEFAULT_CONFIG["voice"]["wake_by_voice"], False)
             self.assertEqual(DEFAULT_CONFIG["tts"]["voice"], "zh-CN-XiaoxiaoNeural")
+
+    def test_model_presets_persistence_and_hot_switch(self) -> None:
+        self.assertGreaterEqual(len(MODEL_PRESETS), 4)
+        self.assertEqual(MODEL_PRESETS[0][1], "gemini-4-neon")
+        self.assertEqual(MODEL_PRESETS[0][2], "medium")
+        self.assertEqual(MODEL_PRESETS[0][3], "high")
+        self.assertEqual(format_model_short_name("gemini-4-neon"), "Neon")
+        self.assertEqual(format_model_short_name("gemini-helium"), "Helium")
+        self.assertEqual(match_model_preset_label("gemini-4-neon", "medium"), MODEL_PRESETS[0][0])
+        self.assertEqual(match_model_preset_label("gemini-4-carbon", "xhigh"), "Carbon XHIGH")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            # Without saved model, falls back to defaults even if active_game was saved earlier
+            save_last_active_game(tmp_dir, "stellaris")
+            self.assertEqual(
+                load_saved_model_selection(tmp_dir, "gemini-4-neon", "medium", "high"),
+                ("gemini-4-neon", "medium", "high"),
+            )
+            # Saving model selection preserves active_game, and saving active_game preserves model selection
+            save_model_selection(tmp_dir, "gemini-helium", "low", "medium")
+            self.assertEqual(load_last_active_game(tmp_dir, ["vic3", "stellaris", "civ6"], "vic3"), "stellaris")
+            self.assertEqual(
+                load_saved_model_selection(tmp_dir, "gemini-4-neon", "medium", "high"),
+                ("gemini-helium", "low", "medium"),
+            )
+            save_last_active_game(tmp_dir, "civ6")
+            self.assertEqual(
+                load_saved_model_selection(tmp_dir, "gemini-4-neon", "medium", "high"),
+                ("gemini-helium", "low", "medium"),
+            )
+
+            # Verify AgyStreamClient.set_model_effort hot-switches CLI flags and deep_effort while keeping setup
+            cfg = load_config()
+            client_cfg = dict(cfg["agy"])
+            client_cfg["raw_log_path"] = str(tmp_dir / "logs" / "agy_raw.log")
+            client = AgyStreamClient(client_cfg, screenshots_dir=tmp_dir / "shots")
+            self.addCleanup(client.close)
+            client.set_campaign_setup("瑞典1836，对手普鲁士")
+
+            with patch.object(client, "_resolve_executable", return_value="agy"):
+                cmd1 = client._build_command()
+                deep1 = client._build_deep_command("复盘")
+            self.assertIn("gemini-4-neon", cmd1)
+            self.assertIn("medium", cmd1)
+            self.assertIn("high", deep1)
+
+            client.set_model_effort("gemini-helium", "low", deep_effort="medium")
+            self.assertEqual(client.model_name, "gemini-helium")
+            self.assertEqual(client.effort_level, "low")
+            self.assertEqual(client.campaign_setup, "瑞典1836，对手普鲁士")
+
+            with patch.object(client, "_resolve_executable", return_value="agy"):
+                cmd2 = client._build_command()
+                deep2 = client._build_deep_command("复盘")
+            self.assertIn("gemini-helium", cmd2)
+            self.assertIn("low", cmd2)
+            self.assertIn("gemini-helium", deep2)
+            self.assertIn("medium", deep2)
 
     def test_three_game_profiles_persistence_and_agy_hot_switch(self) -> None:
         cfg = load_config()

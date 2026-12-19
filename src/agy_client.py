@@ -404,7 +404,7 @@ class AgyStreamClient:
         self.max_screenshots = int(agy_cfg.get("max_screenshots_per_session", 2))
         self.prewarm_after_reset = bool(agy_cfg.get("prewarm_after_reset", True))
         self.auto_cache_web_answers = bool(agy_cfg.get("auto_cache_web_answers", True))
-        self.deep_effort = str(agy_cfg.get("deep_effort", "medium"))
+        self.deep_effort = str(agy_cfg.get("deep_effort", "high"))
         self.deep_keywords = [
             str(k).strip().lower() for k in (agy_cfg.get("deep_keywords") or []) if str(k).strip()
         ]
@@ -436,6 +436,14 @@ class AgyStreamClient:
     @property
     def campaign_setup(self) -> str | None:
         return self._campaign_setup
+
+    @property
+    def model_name(self) -> str:
+        return str(self.cfg.get("model", "gemini-4-neon"))
+
+    @property
+    def effort_level(self) -> str:
+        return str(self.cfg.get("effort", "medium"))
 
     @staticmethod
     def _resolve_knowledge_dir(agy_cfg: dict[str, Any]) -> Path | None:
@@ -499,6 +507,35 @@ class AgyStreamClient:
             if changed:
                 self._injected_cards.clear()
 
+    def set_model_effort(
+        self,
+        model: str,
+        effort: str,
+        deep_effort: str | None = None,
+        history_context: str | None = None,
+    ) -> None:
+        """Hot-switch Antigravity model and thinking effort and restart the CLI session cleanly."""
+        clean_model = str(model).strip()
+        clean_effort = str(effort).strip().lower()
+        clean_deep = str(deep_effort).strip().lower() if deep_effort else None
+        cleaned_hist = (
+            history_context.strip()
+            if isinstance(history_context, str) and history_context.strip()
+            else None
+        )
+        with self._lock:
+            self.cfg = dict(self.cfg)
+            if clean_model:
+                self.cfg["model"] = clean_model
+            if clean_effort:
+                self.cfg["effort"] = clean_effort
+            if clean_deep:
+                self.cfg["deep_effort"] = clean_deep
+                self.deep_effort = clean_deep
+            if cleaned_hist is not None:
+                self._last_turn_summary = cleaned_hist
+            self.close()
+
     def switch_profile(
         self,
         *,
@@ -509,6 +546,7 @@ class AgyStreamClient:
         campaign_setup: str | None = None,
         model: str | None = None,
         effort: str | None = None,
+        deep_effort: str | None = None,
     ) -> None:
         """Hot-switch AI persona, system prompt, knowledge directory, and restart session cleanly."""
         cleaned_hist = (
@@ -528,6 +566,9 @@ class AgyStreamClient:
                 self.cfg["model"] = model
             if effort:
                 self.cfg["effort"] = effort
+            if deep_effort:
+                self.cfg["deep_effort"] = deep_effort
+                self.deep_effort = deep_effort
             self._router = router
             self.knowledge_dir = knowledge_dir.resolve() if knowledge_dir is not None else None
             self._last_turn_summary = cleaned_hist
@@ -614,9 +655,9 @@ class AgyStreamClient:
         cmd = [
             exe,
             "--model",
-            str(self.cfg.get("model", "gemini-helium")),
+            str(self.cfg.get("model", "gemini-4-neon")),
             "--effort",
-            str(self.cfg.get("effort", "low")),
+            str(self.cfg.get("effort", "medium")),
             "--input-format",
             "stream-json",
             "--output-format",
@@ -638,7 +679,7 @@ class AgyStreamClient:
             "-p",
             prompt,
             "--model",
-            str(self.cfg.get("model", "gemini-helium")),
+            str(self.cfg.get("model", "gemini-4-neon")),
             "--effort",
             self.deep_effort,
             "--output-format",
@@ -890,18 +931,18 @@ class AgyStreamClient:
                 self.on_log(f"[agy usage] {json.dumps(usage, ensure_ascii=False)}")
             reply, err_msg = extract_final_response(envelope)
             if err_msg:
-                raise AgyClientError(f"Helium 深度模式返回错误: {err_msg}（详见 logs/agy_raw.log）")
+                raise AgyClientError(f"{self.model_name} 深度模式返回错误: {err_msg}（详见 logs/agy_raw.log）")
             if not reply:
                 summary = _summarize_raw_event(envelope)
                 raise AgyClientError(
-                    f"Helium 深度模式未返回有效回复内容（原始输出: {summary}；详见 logs/agy_raw.log）"
+                    f"{self.model_name} 深度模式未返回有效回复内容（原始输出: {summary}；详见 logs/agy_raw.log）"
                 )
         else:
             reply = raw_out
             if not reply:
                 detail = f"stderr: {raw_err[:160]}" if raw_err else "stdout 为空"
                 raise AgyClientError(
-                    f"Helium 深度模式未返回有效回复内容（{detail}；详见 logs/agy_raw.log）"
+                    f"{self.model_name} 深度模式未返回有效回复内容（{detail}；详见 logs/agy_raw.log）"
                 )
 
         if on_delta and reply:
@@ -919,7 +960,7 @@ class AgyStreamClient:
             with self._lock:
                 if self._session_generation != target_gen:
                     return
-                self.on_log("达到防膨胀阈值，后台重置并预热新 Helium 会话...")
+                self.on_log(f"达到防膨胀阈值，后台重置并预热新 {self.model_name} 会话...")
                 self.close()
                 if self.prewarm_after_reset:
                     try:
@@ -971,7 +1012,7 @@ class AgyStreamClient:
                 self.close()
                 raise AgyClientError(f"无法写入 Antigravity CLI stdin: {exc}") from exc
 
-            timeout = float(self.cfg.get("turn_timeout_seconds", 60))
+            timeout = float(self.cfg.get("turn_timeout_seconds", 90))
             deadline = time.monotonic() + timeout
             accumulated: list[str] = []
             final_reply = ""
@@ -982,7 +1023,7 @@ class AgyStreamClient:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     self.close()
-                    raise AgyClientError(f"等待 Helium 模型回复超时 ({int(timeout)}秒)。已重置会话。")
+                    raise AgyClientError(f"等待 {self.model_name} 回复超时 ({int(timeout)}秒)。已重置会话。")
 
                 try:
                     event = out_q.get(timeout=min(remaining, 0.5))
@@ -1031,7 +1072,7 @@ class AgyStreamClient:
                     if err_msg:
                         if was_first_turn:
                             self.close()
-                        raise AgyClientError(f"Helium 返回错误: {err_msg}（详见 logs/agy_raw.log）")
+                        raise AgyClientError(f"{self.model_name} 返回错误: {err_msg}（详见 logs/agy_raw.log）")
 
                     leaked = _result_has_leaked_error(event)
                     if leaked and final_text:
@@ -1052,7 +1093,7 @@ class AgyStreamClient:
                         if was_first_turn:
                             self.close()
                         raise AgyClientError(
-                            f"Helium 未返回有效回复内容（{detail}；完整原始流见 logs/agy_raw.log）"
+                            f"{self.model_name} 未返回有效回复内容（{detail}；完整原始流见 logs/agy_raw.log）"
                         )
 
                     missing_tail = _compute_missing_tail(acc_text, final_text)
@@ -1149,6 +1190,9 @@ class MockAgyClient:
         self._campaign_setup: str | None = None
         self._router: KnowledgeRouter | None = _kwargs.get("router")
         self._system_prompt: str = str(_kwargs.get("system_prompt", ""))
+        self._model: str = str(_kwargs.get("model", "gemini-4-neon"))
+        self._effort: str = str(_kwargs.get("effort", "medium"))
+        self.deep_effort: str = str(_kwargs.get("deep_effort", "high"))
         self.knowledge_dir: Path | None = None
         self.last_turn_used_web: bool = False
         self.last_auto_cached_path: Path | None = None
@@ -1160,6 +1204,14 @@ class MockAgyClient:
     @property
     def campaign_setup(self) -> str | None:
         return self._campaign_setup
+
+    @property
+    def model_name(self) -> str:
+        return self._model
+
+    @property
+    def effort_level(self) -> str:
+        return self._effort
 
     def set_initial_history_context(self, summary_text: str | None) -> None:
         self._initial_history = (
@@ -1175,6 +1227,22 @@ class MockAgyClient:
             else None
         )
 
+    def set_model_effort(
+        self,
+        model: str,
+        effort: str,
+        deep_effort: str | None = None,
+        history_context: str | None = None,
+    ) -> None:
+        if model:
+            self._model = str(model).strip()
+        if effort:
+            self._effort = str(effort).strip().lower()
+        if deep_effort:
+            self.deep_effort = str(deep_effort).strip().lower()
+        if history_context is not None:
+            self.set_initial_history_context(history_context)
+
     def switch_profile(
         self,
         *,
@@ -1185,10 +1253,17 @@ class MockAgyClient:
         campaign_setup: str | None = None,
         model: str | None = None,
         effort: str | None = None,
+        deep_effort: str | None = None,
     ) -> None:
         self._system_prompt = system_prompt
         self._router = router
         self.knowledge_dir = knowledge_dir.resolve() if knowledge_dir is not None else None
+        if model:
+            self._model = str(model).strip()
+        if effort:
+            self._effort = str(effort).strip().lower()
+        if deep_effort:
+            self.deep_effort = str(deep_effort).strip().lower()
         self.set_initial_history_context(history_context)
         self.set_campaign_setup(campaign_setup)
 
@@ -1208,7 +1283,7 @@ class MockAgyClient:
             hits = self._router.select(question, context_hint=self._campaign_setup)
             if hits:
                 kb_note = f" [命中本地卡: {', '.join(str(c.get('title', c.get('id'))) for c in hits)}]"
-        reply = f"[模拟 Helium]{shot_note}{setup_note}{kb_note} 收到「{question}」：请按当前模式面板检查核心产出并推进关键科技。"
+        reply = f"[模拟 {self._model} ({self._effort})]{shot_note}{setup_note}{kb_note} 收到「{question}」：请按当前模式面板检查核心产出并推进关键科技。"
         for chunk in [reply[i : i + 8] for i in range(0, len(reply), 8)]:
             if on_delta:
                 on_delta(chunk)

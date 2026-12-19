@@ -61,34 +61,64 @@ def build_game_profiles(cfg: dict[str, Any]) -> dict[str, GameProfile]:
     return profiles
 
 
-def load_last_active_game(
-    history_root: Path,
-    available_ids: list[str],
-    default_id: str,
-) -> str:
-    """Restore last selected game mode from `history/app_state.json` if valid."""
+MODEL_PRESETS: list[tuple[str, str, str, str]] = [
+    # (UI label, model_id, effort, deep_effort)
+    ("Neon Medium (推荐)", "gemini-4-neon", "medium", "high"),
+    ("Neon Low (快+稳)", "gemini-4-neon", "low", "medium"),
+    ("Neon High (深度)", "gemini-4-neon", "high", "xhigh"),
+    ("Helium Medium (省)", "gemini-helium", "medium", "high"),
+    ("Helium Low (极速)", "gemini-helium", "low", "medium"),
+]
+
+VALID_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
+
+
+def format_model_short_name(model_id: str) -> str:
+    """Return a concise UI-friendly short name for an Antigravity CLI model ID."""
+    low = (model_id or "").strip().lower()
+    if "neon" in low:
+        return "Neon"
+    if "helium" in low:
+        return "Helium"
+    if "carbon" in low:
+        return "Carbon"
+    if "hydrogen" in low:
+        return "Hydrogen"
+    return (model_id or "AI").strip() or "AI"
+
+
+def match_model_preset_label(model_id: str, effort: str) -> str:
+    """Match a `(model_id, effort)` pair to a `MODEL_PRESETS` label or build a clean custom label."""
+    norm_model = (model_id or "").strip().lower()
+    norm_effort = (effort or "").strip().lower()
+    for label, preset_model, preset_effort, _deep in MODEL_PRESETS:
+        if preset_model.lower() == norm_model and preset_effort.lower() == norm_effort:
+            return label
+    short = format_model_short_name(model_id)
+    eff_title = norm_effort.upper() if norm_effort == "xhigh" else norm_effort.capitalize()
+    return f"{short} {eff_title}".strip()
+
+
+def _load_app_state(history_root: Path) -> dict[str, Any]:
     state_path = history_root / "app_state.json"
-    if state_path.exists():
-        try:
-            with state_path.open("r", encoding="utf-8-sig") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                saved = str(data.get("active_game", "")).strip()
-                if saved in available_ids:
-                    return saved
-        except (OSError, json.JSONDecodeError, ValueError):
-            pass
-    if default_id in available_ids:
-        return default_id
-    return available_ids[0] if available_ids else "vic3"
+    if not state_path.exists():
+        return {}
+    try:
+        with state_path.open("r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError, ValueError):
+        return {}
 
 
-def save_last_active_game(history_root: Path, game_id: str) -> None:
-    """Atomically persist the active game mode (Python 3.9+ compatible)."""
+def _save_app_state(history_root: Path, updates: dict[str, Any]) -> None:
+    """Atomically merge `updates` into `history/app_state.json` (Python 3.9+ compatible)."""
     history_root.mkdir(parents=True, exist_ok=True)
+    state = _load_app_state(history_root)
+    state.update(updates)
     state_path = history_root / "app_state.json"
     tmp_path = history_root / f".app_state.json.tmp.{os.getpid()}.{threading.get_ident()}"
-    payload = json.dumps({"active_game": game_id}, ensure_ascii=False, indent=2) + "\n"
+    payload = json.dumps(state, ensure_ascii=False, indent=2) + "\n"
     try:
         with tmp_path.open("w", encoding="utf-8", newline="\n") as f:
             f.write(payload)
@@ -99,3 +129,58 @@ def save_last_active_game(history_root: Path, game_id: str) -> None:
                 tmp_path.unlink()
             except OSError:
                 pass
+
+
+def load_last_active_game(
+    history_root: Path,
+    available_ids: list[str],
+    default_id: str,
+) -> str:
+    """Restore last selected game mode from `history/app_state.json` if valid."""
+    data = _load_app_state(history_root)
+    saved = str(data.get("active_game", "")).strip()
+    if saved in available_ids:
+        return saved
+    if default_id in available_ids:
+        return default_id
+    return available_ids[0] if available_ids else "vic3"
+
+
+def save_last_active_game(history_root: Path, game_id: str) -> None:
+    """Atomically persist the active game mode while preserving other app_state keys."""
+    _save_app_state(history_root, {"active_game": game_id})
+
+
+def load_saved_model_selection(
+    history_root: Path,
+    default_model: str,
+    default_effort: str,
+    default_deep_effort: str,
+) -> tuple[str, str, str]:
+    """Restore saved `(model, effort, deep_effort)` from `history/app_state.json` if valid."""
+    data = _load_app_state(history_root)
+    model = str(data.get("model", "")).strip() or default_model
+    effort = str(data.get("effort", "")).strip().lower()
+    if effort not in VALID_EFFORTS:
+        effort = default_effort
+    deep_effort = str(data.get("deep_effort", "")).strip().lower()
+    if deep_effort not in VALID_EFFORTS:
+        deep_effort = default_deep_effort
+    return model, effort, deep_effort
+
+
+def save_model_selection(
+    history_root: Path,
+    model: str,
+    effort: str,
+    deep_effort: str,
+) -> None:
+    """Atomically persist selected `(model, effort, deep_effort)` in `history/app_state.json`."""
+    _save_app_state(
+        history_root,
+        {
+            "model": str(model).strip(),
+            "effort": str(effort).strip().lower(),
+            "deep_effort": str(deep_effort).strip().lower(),
+        },
+    )
