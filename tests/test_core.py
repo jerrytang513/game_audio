@@ -56,7 +56,13 @@ from src.audio_feedback import (
     play_cue,
     synthesize_cue,
 )
-from src.config import APP_ROOT, DEFAULT_CONFIG, load_config, resolve_path
+from src.config import (
+    APP_ROOT,
+    DEFAULT_CONFIG,
+    load_config,
+    resolve_path,
+    resolve_ui_font_family,
+)
 from src.game_profiles import (
     MODEL_PRESETS,
     build_game_profiles,
@@ -1373,7 +1379,24 @@ class TestConfigAndModuleIntegrity(unittest.TestCase):
         self.assertEqual(cfg["screenshot"]["quality"], 80)
         self.assertIs(cfg["tts"]["enabled"], False)
         self.assertIs(cfg["ui"]["tts_enabled"], False)
+        self.assertEqual(cfg["ui"]["font_family"], "auto")
+        self.assertEqual(cfg["ui"]["font_size"], 15)
         self.assertEqual(cfg["tts"]["engine"], "auto")
+
+        # Verify CJK-safe sans-serif font auto-selection & custom override
+        self.assertEqual(
+            resolve_ui_font_family("auto", ["SimSun", "Roboto", "Microsoft YaHei UI", "Segoe UI"]),
+            "Microsoft YaHei UI",
+        )
+        self.assertEqual(
+            resolve_ui_font_family("auto", ["Helvetica", "PingFang SC"]),
+            "PingFang SC",
+        )
+        self.assertEqual(
+            resolve_ui_font_family("Noto Sans SC", ["SimSun", "Noto Sans SC"]),
+            "Noto Sans SC",
+        )
+        self.assertIsNone(resolve_ui_font_family("auto", []))
 
         with tempfile.TemporaryDirectory() as tmp:
             custom = Path(tmp) / "custom.json"

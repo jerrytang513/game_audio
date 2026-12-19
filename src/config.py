@@ -140,9 +140,44 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "window_height": 820,
         "always_on_top": False,
         "tts_enabled": False,
-        "font_size": 14,
+        "font_family": "auto",
+        "font_size": 15,
     },
 }
+
+PREFERRED_UI_FONTS: tuple[str, ...] = (
+    "Microsoft YaHei UI",
+    "Microsoft YaHei",
+    "Noto Sans CJK SC",
+    "Noto Sans SC",
+    "Source Han Sans SC",
+    "PingFang SC",
+    "Hiragino Sans GB",
+    "WenQuanYi Micro Hei",
+    "Segoe UI",
+)
+
+
+def resolve_ui_font_family(
+    configured: str | None,
+    available_families: Any,
+) -> str | None:
+    """Pick a crisp CJK-capable sans-serif font matching Chrome/Gemini rendering on the host OS."""
+    avail_by_lower: dict[str, str] = {}
+    for fam in available_families or ():
+        name = str(fam).strip()
+        if name and name.lower() not in avail_by_lower:
+            avail_by_lower[name.lower()] = name
+
+    req = (configured or "").strip()
+    if req and req.lower() not in ("auto", "default"):
+        return avail_by_lower.get(req.lower(), req)
+
+    for candidate in PREFERRED_UI_FONTS:
+        hit = avail_by_lower.get(candidate.lower())
+        if hit:
+            return hit
+    return None
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:

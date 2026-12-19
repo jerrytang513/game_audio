@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import queue
 import threading
+import tkinter.font as tkfont
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -13,7 +14,7 @@ from PIL import Image
 
 from .agy_client import AgyClientError, AgyStreamClient, MockAgyClient
 from .audio_feedback import VoiceSpeaker, play_cue
-from .config import resolve_path
+from .config import resolve_path, resolve_ui_font_family
 from .game_profiles import (
     MODEL_PRESETS,
     GameProfile,
@@ -103,7 +104,15 @@ class Vic3AssistantApp(ctk.CTk):
         self._always_on_top = bool(ui_cfg.get("always_on_top", False))
         self.attributes("-topmost", self._always_on_top)
 
-        self._font_size = int(ui_cfg.get("font_size", 14))
+        try:
+            avail_fonts = tkfont.families(self)
+        except Exception:
+            avail_fonts = ()
+        self._font_family: str | None = resolve_ui_font_family(
+            str(ui_cfg.get("font_family", "auto")),
+            avail_fonts,
+        )
+        self._font_size = int(ui_cfg.get("font_size", 15))
         self._beep_enabled = bool(voice_cfg.get("beep_feedback", True))
         self._cue_volume = float(voice_cfg.get("cue_volume", 0.18))
         self._rec_hk_label = format_hotkey_label(str(hk_cfg.get("toggle_record", "`")))
@@ -195,6 +204,11 @@ class Vic3AssistantApp(ctk.CTk):
         self.after(30, self._drain_ui_queue)
         self.after(120, self._start_background_services)
 
+    def _font(self, size: int, weight: str = "normal") -> ctk.CTkFont:
+        if self._font_family:
+            return ctk.CTkFont(family=self._font_family, size=size, weight=weight)
+        return ctk.CTkFont(size=size, weight=weight)
+
     def _model_short_name(self) -> str:
         return format_model_short_name(self._active_model)
 
@@ -243,7 +257,7 @@ class Vic3AssistantApp(ctk.CTk):
             mode_bar,
             values=mode_labels,
             command=self._on_game_mode_selected,
-            font=ctk.CTkFont(size=13, weight="bold"),
+            font=self._font(13, weight="bold"),
             height=32,
         )
         self.mode_selector.set(self.current_profile.short_label)
@@ -252,7 +266,7 @@ class Vic3AssistantApp(ctk.CTk):
         ctk.CTkLabel(
             mode_bar,
             text="🧠 模型:",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=self._font(12, weight="bold"),
         ).grid(row=1, column=0, padx=(10, 6), pady=(0, 6))
 
         initial_model_label = match_model_preset_label(self._active_model, self._active_effort)
@@ -271,6 +285,8 @@ class Vic3AssistantApp(ctk.CTk):
             variable=self.model_preset_var,
             command=self._on_model_preset_changed,
             height=26,
+            font=self._font(12),
+            dropdown_font=self._font(12),
             fg_color="#1e293b",
             button_color="#334155",
             button_hover_color="#475569",
@@ -285,7 +301,7 @@ class Vic3AssistantApp(ctk.CTk):
         ctk.CTkLabel(
             session_bar,
             text="📂 存档局:",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=self._font(12, weight="bold"),
         ).grid(row=0, column=0, padx=(10, 6), pady=6)
 
         sessions = self.history.list_sessions()
@@ -297,6 +313,8 @@ class Vic3AssistantApp(ctk.CTk):
             variable=self.session_var,
             command=self._on_session_selected,
             height=28,
+            font=self._font(12),
+            dropdown_font=self._font(12),
         )
         self.session_menu.grid(row=0, column=1, padx=4, pady=6, sticky="ew")
 
@@ -305,6 +323,7 @@ class Vic3AssistantApp(ctk.CTk):
             text="+ 新局",
             width=64,
             height=28,
+            font=self._font(12),
             fg_color="#334155",
             hover_color="#475569",
             command=self._create_new_session_dialog,
@@ -316,6 +335,7 @@ class Vic3AssistantApp(ctk.CTk):
             text="⭐ 存攻略",
             width=74,
             height=28,
+            font=self._font(12),
             fg_color="#0f766e",
             hover_color="#115e59",
             command=self.save_last_qa_to_knowledge,
@@ -326,7 +346,7 @@ class Vic3AssistantApp(ctk.CTk):
         self.setup_label = ctk.CTkLabel(
             session_bar,
             text="🎯 本局配置: 未设定（直接语音说“这局选XX，对手有YY”或点右侧设置）",
-            font=ctk.CTkFont(size=11),
+            font=self._font(12),
             text_color="#cbd5e1",
             anchor="w",
             wraplength=340,
@@ -341,7 +361,7 @@ class Vic3AssistantApp(ctk.CTk):
             height=24,
             fg_color="#334155",
             hover_color="#475569",
-            font=ctk.CTkFont(size=11),
+            font=self._font(12),
             command=self._edit_campaign_setup_dialog,
         )
         self.edit_setup_btn.grid(row=1, column=3, padx=(2, 8), pady=(0, 6))
@@ -359,7 +379,7 @@ class Vic3AssistantApp(ctk.CTk):
         self.status_badge = ctk.CTkLabel(
             top,
             text=idle_text,
-            font=ctk.CTkFont(size=15, weight="bold"),
+            font=self._font(14, weight="bold"),
             text_color="#4ade80",
             anchor="w",
         )
@@ -372,7 +392,7 @@ class Vic3AssistantApp(ctk.CTk):
         self.live_hint = ctk.CTkLabel(
             top,
             text=f"【{self.current_profile.short_label}】已加载 {len(self.router.cards)} 张本地攻略卡，正在启动离线语音...",
-            font=ctk.CTkFont(size=12),
+            font=self._font(12),
             text_color="#94a3b8",
             anchor="w",
             wraplength=430,
@@ -391,7 +411,7 @@ class Vic3AssistantApp(ctk.CTk):
         self.shot_info_label = ctk.CTkLabel(
             self.shot_frame,
             text="未截取主屏",
-            font=ctk.CTkFont(size=12),
+            font=self._font(12),
             anchor="w",
             justify="left",
         )
@@ -402,6 +422,7 @@ class Vic3AssistantApp(ctk.CTk):
             text="清除",
             width=54,
             height=28,
+            font=self._font(12),
             fg_color="#475569",
             hover_color="#64748b",
             command=self.clear_screenshot,
@@ -409,14 +430,34 @@ class Vic3AssistantApp(ctk.CTk):
         self.clear_shot_btn.grid(row=0, column=2, padx=8, pady=8)
         self.shot_frame.grid_remove()
 
-        # 4. Conversation panel
+        # 4. Conversation panel (Gemini dark-mode styling + crisp CJK sans-serif + char wrapping)
         self.chat_box = ctk.CTkTextbox(
             self,
             corner_radius=12,
-            font=ctk.CTkFont(size=self._font_size),
-            wrap="word",
+            font=self._font(self._font_size),
+            fg_color="#131314",
+            text_color="#e3e3e3",
+            border_width=1,
+            border_color="#2d2f31",
+            wrap="char",
         )
         self.chat_box.grid(row=4, column=0, padx=12, pady=6, sticky="nsew")
+        try:
+            self.chat_box._textbox.configure(
+                spacing1=3,
+                spacing2=7,
+                spacing3=5,
+                padx=14,
+                pady=12,
+            )
+            self.chat_box.tag_config("user_hdr", foreground="#9aa0a6")
+            self.chat_box.tag_config("user_body", foreground="#f8fafc")
+            self.chat_box.tag_config("ai_hdr", foreground="#8ab4f8")
+            self.chat_box.tag_config("ai_body", foreground="#e3e3e3")
+            self.chat_box.tag_config("sys_msg", foreground="#9aa0a6")
+            self.chat_box.tag_config("err_msg", foreground="#f28b82")
+        except Exception:
+            pass
         self.chat_box.configure(state="disabled")
 
         # 5. Action buttons + voice selector + text input
@@ -427,6 +468,7 @@ class Vic3AssistantApp(ctk.CTk):
         self.record_btn = ctk.CTkButton(
             controls,
             text=f"🎙️ 录音 ({self._rec_hk_label})",
+            font=self._font(13),
             command=self.toggle_record,
         )
         self.record_btn.grid(row=0, column=0, padx=(8, 4), pady=(8, 4), sticky="ew")
@@ -434,6 +476,7 @@ class Vic3AssistantApp(ctk.CTk):
         self.shot_btn = ctk.CTkButton(
             controls,
             text=f"📸 截主屏 ({self._shot_hk_label})",
+            font=self._font(13),
             fg_color="#0f766e",
             hover_color="#115e59",
             command=self.take_screenshot,
@@ -443,6 +486,7 @@ class Vic3AssistantApp(ctk.CTk):
         self.listen_btn = ctk.CTkButton(
             controls,
             text=f"⏸️ 暂停 ({self._listen_hk_label})",
+            font=self._font(13),
             fg_color="#475569",
             hover_color="#64748b",
             command=self.toggle_listen,
@@ -452,6 +496,7 @@ class Vic3AssistantApp(ctk.CTk):
         self.tts_btn = ctk.CTkButton(
             controls,
             text="🔊 播报: 开" if self.tts.enabled else "🔇 播报: 关",
+            font=self._font(12),
             fg_color="#1d4ed8" if self.tts.enabled else "#334155",
             hover_color="#1e40af" if self.tts.enabled else "#475569",
             command=self.toggle_tts,
@@ -465,6 +510,8 @@ class Vic3AssistantApp(ctk.CTk):
             values=[p[0] for p in VOICE_PRESETS],
             variable=self.voice_preset_var,
             command=self._on_voice_preset_changed,
+            font=self._font(12),
+            dropdown_font=self._font(12),
             fg_color="#334155",
             button_color="#475569",
             button_hover_color="#64748b",
@@ -474,6 +521,7 @@ class Vic3AssistantApp(ctk.CTk):
         self.topmost_btn = ctk.CTkButton(
             controls,
             text="📌 置顶: 开" if self._always_on_top else "📌 置顶: 关",
+            font=self._font(12),
             fg_color="#334155",
             hover_color="#475569",
             command=self.toggle_topmost,
@@ -484,17 +532,28 @@ class Vic3AssistantApp(ctk.CTk):
         input_row.grid(row=2, column=0, columnspan=3, padx=8, pady=(4, 8), sticky="ew")
         input_row.grid_columnconfigure(0, weight=1)
 
-        self.entry = ctk.CTkEntry(input_row, placeholder_text="也可以直接打字提问（回车发送）...")
+        self.entry = ctk.CTkEntry(
+            input_row,
+            font=self._font(13),
+            placeholder_text="也可以直接打字提问（回车发送）...",
+        )
         self.entry.grid(row=0, column=0, padx=(0, 6), sticky="ew")
         self.entry.bind("<Return>", lambda _e: self._submit_text_entry())
 
-        self.send_btn = ctk.CTkButton(input_row, text="发送", width=64, command=self._submit_text_entry)
+        self.send_btn = ctk.CTkButton(
+            input_row,
+            text="发送",
+            width=64,
+            font=self._font(13),
+            command=self._submit_text_entry,
+        )
         self.send_btn.grid(row=0, column=1, padx=(0, 4))
 
         self.reset_btn = ctk.CTkButton(
             input_row,
             text="🔄 重置上下文",
-            width=92,
+            width=96,
+            font=self._font(12),
             fg_color="#334155",
             hover_color="#475569",
             command=self.reset_conversation,
@@ -664,9 +723,11 @@ class Vic3AssistantApp(ctk.CTk):
                 shot = msg.get("screenshot")
                 if role == "user":
                     shot_tag = f" [附截图: {Path(shot).name}]" if shot else ""
-                    self._insert_chat(f"[{ts} 你]{shot_tag}\n{text}\n\n")
+                    self._insert_chat(f"[{ts} 你]{shot_tag}\n", tag="user_hdr")
+                    self._insert_chat(f"{text}\n\n", tag="user_body")
                 elif role == "assistant":
-                    self._insert_chat(f"[AI · {self.current_profile.short_label}]\n{text}\n\n")
+                    self._insert_chat(f"[AI · {self.current_profile.short_label}]\n", tag="ai_hdr")
+                    self._insert_chat(f"{text}\n\n", tag="ai_body")
         else:
             if self.voice.wake_by_voice:
                 guide_line = "• 说「开始」说话，说「结束」发给 AI；说「截图」拍主屏"
@@ -733,15 +794,18 @@ class Vic3AssistantApp(ctk.CTk):
 
     # ---- UI text & status helpers ----
 
-    def _insert_chat(self, text: str) -> None:
+    def _insert_chat(self, text: str, tag: str | None = None) -> None:
         self.chat_box.configure(state="normal")
-        self.chat_box.insert("end", text)
+        if tag:
+            self.chat_box.insert("end", text, tag)
+        else:
+            self.chat_box.insert("end", text)
         self.chat_box.see("end")
         self.chat_box.configure(state="disabled")
 
     def _append_system(self, msg: str) -> None:
         ts = datetime.now().strftime("%H:%M:%S")
-        self._insert_chat(f"[{ts} 系统] {msg}\n\n")
+        self._insert_chat(f"[{ts} 系统] {msg}\n\n", tag="sys_msg")
 
     def _set_status_badge(self, text: str, color: str) -> None:
         self.status_badge.configure(text=text, text_color=color)
@@ -957,9 +1021,9 @@ class Vic3AssistantApp(ctk.CTk):
 
         ts = datetime.now().strftime("%H:%M:%S")
         shot_tag = f" [附截图: {shot_to_send.name}]" if shot_to_send else ""
-        self._insert_chat(
-            f"[{ts} 你]{shot_tag}\n{question}\n\n[{model_label} · {self.current_profile.short_label}]\n"
-        )
+        self._insert_chat(f"[{ts} 你]{shot_tag}\n", tag="user_hdr")
+        self._insert_chat(f"{question}\n\n", tag="user_body")
+        self._insert_chat(f"[{model_label} · {self.current_profile.short_label}]\n", tag="ai_hdr")
         self._set_status_badge(
             f"🟡 {model_label} ({self.current_profile.short_label}) 思考中...",
             "#facc15",
@@ -974,7 +1038,7 @@ class Vic3AssistantApp(ctk.CTk):
             def _on_delta(delta: str) -> None:
                 nonlocal streamed_any
                 streamed_any = True
-                self._enqueue_ui(lambda d=delta: self._insert_chat(d))
+                self._enqueue_ui(lambda d=delta: self._insert_chat(d, tag="ai_body"))
 
             try:
                 final_reply = self.agy.ask(
@@ -1001,8 +1065,8 @@ class Vic3AssistantApp(ctk.CTk):
         shot_path: Path | None,
     ) -> None:
         if not streamed_any:
-            self._insert_chat(reply or "（无回复内容）")
-        self._insert_chat("\n\n")
+            self._insert_chat(reply or "（无回复内容）", tag="ai_body")
+        self._insert_chat("\n\n", tag="ai_body")
         self._busy = False
         self._last_qa = (question, reply)
 
@@ -1021,7 +1085,7 @@ class Vic3AssistantApp(ctk.CTk):
             self.tts.speak(reply)
 
     def _on_helium_error(self, err_msg: str) -> None:
-        self._insert_chat(f"⚠ {err_msg}\n\n")
+        self._insert_chat(f"⚠ {err_msg}\n\n", tag="err_msg")
         self._busy = False
         self._restore_idle_badge()
         self.live_hint.configure(text="请求出错，详情见 logs/agy_raw.log。")
