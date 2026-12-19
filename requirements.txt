@@ -1,0 +1,16 @@
+# Core UI & Screenshot
+customtkinter>=5.2.2
+Pillow>=10.0.0
+mss>=9.0.1
+
+# Offline Voice Recognition & Audio Capture
+sounddevice>=0.4.7
+numpy>=1.26.0
+vosk>=0.3.45
+
+# Global Hotkeys & Optional Local TTS
+pynput>=1.7.7
+pyttsx3>=2.90
+
+# Optional: High-accuracy Whisper backend (uncomment if desired)
+# faster-whisper>=1.0.3

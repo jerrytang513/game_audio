@@ -1,0 +1,43 @@
+{
+  "agy": {
+    "executable": "agy",
+    "model": "gemini-helium",
+    "effort": "low",
+    "mode": "auto",
+    "extra_args": [],
+    "turn_timeout_seconds": 60,
+    "system_prompt": "你是《维多利亚 3》(Victoria 3) 的实时游戏语音助手。玩家正在大屏幕上玩游戏，请用极其简短、直接、可执行的中文回答：通常 1 到 3 句话，总字数尽量不超过 80 字，直接说去哪里点、怎么操作或核心原因，不要客套话、不要分大段长篇大论。如果消息中附带了截图文件路径，请先用文件读取工具查看该截图，再结合当前游戏画面给出精准操作建议。"
+  },
+  "voice": {
+    "enabled": true,
+    "engine": "vosk",
+    "vosk_model_dir": "models/vosk-model-small-cn-0.22",
+    "vosk_model_url": "https://alphacephei.com/vosk/models/vosk-model-small-cn-0.22.zip",
+    "whisper_model_size": "small",
+    "sample_rate": 16000,
+    "input_device": null,
+    "start_keywords": ["开始", "开始提问", "开始录音"],
+    "stop_keywords": ["结束", "发送", "问完了", "说完了"],
+    "screenshot_keywords": ["截图", "截屏", "看屏幕", "看画面"],
+    "beep_feedback": true,
+    "max_record_seconds": 30
+  },
+  "screenshot": {
+    "monitor_index": 1,
+    "save_dir": "screenshots",
+    "max_width": 1920,
+    "max_history": 20
+  },
+  "hotkeys": {
+    "toggle_record": "f9",
+    "take_screenshot": "f10",
+    "toggle_listen": "f8"
+  },
+  "ui": {
+    "window_width": 460,
+    "window_height": 740,
+    "always_on_top": false,
+    "tts_enabled": false,
+    "font_size": 14
+  }
+}
