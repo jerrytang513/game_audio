@@ -36,11 +36,17 @@ def build_user_prompt(
     is_first_turn: bool = False,
     knowledge_block: str | None = None,
     prev_summary: str | None = None,
+    campaign_setup: str | None = None,
+    deep_guides_index: str | None = None,
 ) -> str:
     """Build the compact text payload sent to `agy` for a turn."""
     parts: list[str] = []
     if is_first_turn and system_prompt:
         parts.append(f"[系统设定]\n{system_prompt.strip()}")
+    if is_first_turn and campaign_setup and campaign_setup.strip():
+        parts.append(f"[本局配置]\n{campaign_setup.strip()}")
+    if is_first_turn and deep_guides_index and deep_guides_index.strip():
+        parts.append(deep_guides_index.strip())
     if is_first_turn and prev_summary:
         parts.append(f"[上轮简记]\n{prev_summary.strip()}")
     if knowledge_block:
@@ -50,6 +56,37 @@ def build_user_prompt(
         parts.append(f"[主屏截图] 仅用文件读取工具查看一次: {abs_path}")
     parts.append(f"玩家提问：{question.strip()}")
     return "\n\n".join(parts)
+
+
+_WEB_TOOL_NAMES = {
+    "google_search",
+    "search_web",
+    "web_search",
+    "read_url_content",
+    "browse",
+    "fetch_url",
+    "web_fetch",
+}
+
+
+def detect_web_tool_call(event: dict[str, Any]) -> str | None:
+    """Return the web-tool name if a `step_update` event executed a web search/browse tool."""
+    if event.get("event") != "step_update":
+        return None
+    for container in (event.get("step_update"), event.get("step"), event):
+        if not isinstance(container, dict):
+            continue
+        candidates = [container.get("tool_name")]
+        tool_info = container.get("tool_info")
+        if isinstance(tool_info, dict):
+            candidates.append(tool_info.get("name"))
+        for raw_name in candidates:
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                continue
+            name = raw_name.strip().lower()
+            if name in _WEB_TOOL_NAMES or "search" in name and "web" in name or name.endswith(":browse"):
+                return name
+    return None
 
 
 def _extract_text_value(value: Any) -> str:
@@ -341,10 +378,12 @@ class AgyStreamClient:
         on_log: Callable[[str], None] | None = None,
         router: KnowledgeRouter | None = None,
         raw_log_path: Path | str | None = None,
+        on_auto_cached: Callable[[Path], None] | None = None,
     ) -> None:
-        self.cfg = agy_cfg
+        self.cfg = dict(agy_cfg)
         self.screenshots_dir = screenshots_dir.resolve()
         self.on_log = on_log or (lambda _msg: None)
+        self.on_auto_cached = on_auto_cached
 
         self.knowledge_dir: Path | None = self._resolve_knowledge_dir(agy_cfg)
         if router is not None:
@@ -364,6 +403,7 @@ class AgyStreamClient:
         self.max_turns = int(agy_cfg.get("max_turns_per_session", 6))
         self.max_screenshots = int(agy_cfg.get("max_screenshots_per_session", 2))
         self.prewarm_after_reset = bool(agy_cfg.get("prewarm_after_reset", True))
+        self.auto_cache_web_answers = bool(agy_cfg.get("auto_cache_web_answers", True))
         self.deep_effort = str(agy_cfg.get("deep_effort", "medium"))
         self.deep_keywords = [
             str(k).strip().lower() for k in (agy_cfg.get("deep_keywords") or []) if str(k).strip()
@@ -383,12 +423,19 @@ class AgyStreamClient:
         self._screenshot_count = 0
         self._injected_cards: set[str] = set()
         self._last_turn_summary: str | None = None
+        self._campaign_setup: str | None = None
         self.last_usage: dict[str, Any] | None = None
         self.conversation_id: str | None = None
+        self.last_turn_used_web: bool = False
+        self.last_auto_cached_path: Path | None = None
 
     @property
     def router(self) -> KnowledgeRouter | None:
         return self._router
+
+    @property
+    def campaign_setup(self) -> str | None:
+        return self._campaign_setup
 
     @staticmethod
     def _resolve_knowledge_dir(agy_cfg: dict[str, Any]) -> Path | None:
@@ -438,6 +485,20 @@ class AgyStreamClient:
             if self._turn_count > 0:
                 self.close()
 
+    def set_campaign_setup(self, setup_text: str | None) -> None:
+        """Set sticky match setup (country/faction, opponents, difficulty) preserved across auto-resets."""
+        cleaned = (
+            setup_text.strip()
+            if isinstance(setup_text, str) and setup_text.strip()
+            else None
+        )
+        with self._lock:
+            changed = cleaned != self._campaign_setup
+            self._campaign_setup = cleaned
+            # If setup changed mid-session, clear dedup so faction cards can re-trigger
+            if changed:
+                self._injected_cards.clear()
+
     def switch_profile(
         self,
         *,
@@ -445,6 +506,7 @@ class AgyStreamClient:
         router: KnowledgeRouter | None,
         knowledge_dir: Path | None = None,
         history_context: str | None = None,
+        campaign_setup: str | None = None,
         model: str | None = None,
         effort: str | None = None,
     ) -> None:
@@ -452,6 +514,11 @@ class AgyStreamClient:
         cleaned_hist = (
             history_context.strip()
             if isinstance(history_context, str) and history_context.strip()
+            else None
+        )
+        cleaned_setup = (
+            campaign_setup.strip()
+            if isinstance(campaign_setup, str) and campaign_setup.strip()
             else None
         )
         with self._lock:
@@ -464,6 +531,7 @@ class AgyStreamClient:
             self._router = router
             self.knowledge_dir = knowledge_dir.resolve() if knowledge_dir is not None else None
             self._last_turn_summary = cleaned_hist
+            self._campaign_setup = cleaned_setup
             self.close()
 
     def _append_raw_log(self, stream: str, line: str) -> None:
@@ -592,11 +660,47 @@ class AgyStreamClient:
         if self._router is None:
             return None, []
         exclude = self._injected_cards if dedup else None
-        cards = self._router.select(question, exclude_ids=exclude)
+        cards = self._router.select(
+            question,
+            exclude_ids=exclude,
+            context_hint=self._campaign_setup,
+        )
         if not cards:
             return None, []
         card_ids = [str(c.get("id", "")) for c in cards if str(c.get("id", ""))]
         return self._router.format_cards(cards), card_ids
+
+    def _get_deep_guides_index(self) -> str | None:
+        if self._router is None:
+            return None
+        try:
+            idx = self._router.format_deep_guides_index()
+            return idx or None
+        except Exception:
+            return None
+
+    def _auto_cache_web_answer(self, question: str, reply: str) -> Path | None:
+        """Zero-token local caching when Helium escalated to web search during a turn."""
+        if not self.auto_cache_web_answers or self._router is None:
+            return None
+        clean_q = question.strip()
+        clean_r = reply.strip()
+        if not clean_q or len(clean_r) < 12:
+            return None
+        title = clean_q[:24]
+        keywords: list[str] = [title]
+        if self._campaign_setup:
+            keywords.append(self._campaign_setup[:20])
+        content = f"问：{clean_q}\n答：{clean_r}"
+        if self._campaign_setup:
+            content = f"配置：{self._campaign_setup}\n{content}"
+        try:
+            saved = self._router.save_note(title=title, keywords=keywords, content=content)
+            self.on_log(f"[knowledge] 已自动将联网查到的攻略缓存到本地: {saved.name}")
+            return saved
+        except Exception as exc:
+            self.on_log(f"[knowledge] 自动缓存联网攻略失败: {exc}")
+            return None
 
     def _select_knowledge_block(self, question: str, dedup: bool = True) -> str | None:
         block, card_ids = self._select_knowledge(question, dedup=dedup)
@@ -716,6 +820,8 @@ class AgyStreamClient:
             is_first_turn=True,
             knowledge_block=knowledge_block,
             prev_summary=self._last_turn_summary,
+            campaign_setup=self._campaign_setup,
+            deep_guides_index=self._get_deep_guides_index(),
         )
         cmd = self._build_deep_command(prompt)
         self.on_log(f"触发深度战略模式 ({self.deep_effort})")
@@ -836,11 +942,14 @@ class AgyStreamClient:
 
         should_recycle = False
         recycle_gen = 0
+        cached_path: Path | None = None
         with self._lock:
             self.start()
             assert self._proc is not None and self._proc.stdin is not None
             out_q = self._stdout_queue
             stderr_buf = self._stderr_lines
+            self.last_turn_used_web = False
+            self.last_auto_cached_path = None
 
             was_first_turn = self._is_first_turn
             knowledge_block, pending_card_ids = self._select_knowledge(question, dedup=True)
@@ -851,6 +960,8 @@ class AgyStreamClient:
                 is_first_turn=was_first_turn,
                 knowledge_block=knowledge_block,
                 prev_summary=self._last_turn_summary if was_first_turn else None,
+                campaign_setup=self._campaign_setup if was_first_turn else None,
+                deep_guides_index=self._get_deep_guides_index() if was_first_turn else None,
             )
             payload = {"event": "user", "message": {"content": prompt}}
             try:
@@ -865,6 +976,7 @@ class AgyStreamClient:
             accumulated: list[str] = []
             final_reply = ""
             last_result_event: dict[str, Any] | None = None
+            turn_used_web = False
 
             while True:
                 remaining = deadline - time.monotonic()
@@ -901,6 +1013,10 @@ class AgyStreamClient:
                     continue
 
                 if ev_type == "step_update":
+                    web_tool = detect_web_tool_call(event)
+                    if web_tool:
+                        turn_used_web = True
+                        self.on_log(f"[agy web] 检测到联网查最新攻略 ({web_tool})")
                     delta = extract_text_delta(event, streamed_so_far="".join(accumulated))
                     if delta:
                         accumulated.append(delta)
@@ -956,6 +1072,11 @@ class AgyStreamClient:
             if pending_card_ids:
                 self._injected_cards.update(pending_card_ids)
 
+            self.last_turn_used_web = turn_used_web
+            if turn_used_web:
+                cached_path = self._auto_cache_web_answer(question, final_reply)
+                self.last_auto_cached_path = cached_path
+
             self._update_summary(question, final_reply)
             if (
                 (self.max_turns > 0 and self._turn_count >= self.max_turns)
@@ -963,6 +1084,12 @@ class AgyStreamClient:
             ):
                 should_recycle = True
                 recycle_gen = self._session_generation
+
+        if cached_path is not None and self.on_auto_cached is not None:
+            try:
+                self.on_auto_cached(cached_path)
+            except Exception:
+                pass
 
         if should_recycle:
             self._schedule_background_recycle(recycle_gen)
@@ -1019,18 +1146,32 @@ class MockAgyClient:
         self.last_usage: dict[str, Any] | None = None
         self.conversation_id: str | None = "mock-session"
         self._initial_history: str | None = None
+        self._campaign_setup: str | None = None
         self._router: KnowledgeRouter | None = _kwargs.get("router")
         self._system_prompt: str = str(_kwargs.get("system_prompt", ""))
         self.knowledge_dir: Path | None = None
+        self.last_turn_used_web: bool = False
+        self.last_auto_cached_path: Path | None = None
 
     @property
     def router(self) -> KnowledgeRouter | None:
         return self._router
 
+    @property
+    def campaign_setup(self) -> str | None:
+        return self._campaign_setup
+
     def set_initial_history_context(self, summary_text: str | None) -> None:
         self._initial_history = (
             summary_text.strip()
             if isinstance(summary_text, str) and summary_text.strip()
+            else None
+        )
+
+    def set_campaign_setup(self, setup_text: str | None) -> None:
+        self._campaign_setup = (
+            setup_text.strip()
+            if isinstance(setup_text, str) and setup_text.strip()
             else None
         )
 
@@ -1041,6 +1182,7 @@ class MockAgyClient:
         router: KnowledgeRouter | None,
         knowledge_dir: Path | None = None,
         history_context: str | None = None,
+        campaign_setup: str | None = None,
         model: str | None = None,
         effort: str | None = None,
     ) -> None:
@@ -1048,6 +1190,7 @@ class MockAgyClient:
         self._router = router
         self.knowledge_dir = knowledge_dir.resolve() if knowledge_dir is not None else None
         self.set_initial_history_context(history_context)
+        self.set_campaign_setup(campaign_setup)
 
     def start(self) -> None:
         pass
@@ -1059,12 +1202,13 @@ class MockAgyClient:
         on_delta: Callable[[str], None] | None = None,
     ) -> str:
         shot_note = f"（已收到截图 {screenshot_path.name}）" if screenshot_path else ""
+        setup_note = f" [配置:{self._campaign_setup[:16]}]" if self._campaign_setup else ""
         kb_note = ""
         if self._router is not None:
-            hits = self._router.select(question)
+            hits = self._router.select(question, context_hint=self._campaign_setup)
             if hits:
                 kb_note = f" [命中本地卡: {', '.join(str(c.get('title', c.get('id'))) for c in hits)}]"
-        reply = f"[模拟 Helium]{shot_note}{kb_note} 收到「{question}」：请按当前模式面板检查核心产出并推进关键科技。"
+        reply = f"[模拟 Helium]{shot_note}{setup_note}{kb_note} 收到「{question}」：请按当前模式面板检查核心产出并推进关键科技。"
         for chunk in [reply[i : i + 8] for i in range(0, len(reply), 8)]:
             if on_delta:
                 on_delta(chunk)

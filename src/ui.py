@@ -20,7 +20,7 @@ from .game_profiles import (
     load_last_active_game,
     save_last_active_game,
 )
-from .history_store import HistoryStore
+from .history_store import HistoryStore, extract_campaign_setup_candidate
 from .hotkeys import GlobalHotkeyManager, format_hotkey_label
 from .knowledge_router import KnowledgeRouter
 from .screen_capture import ScreenCapturer
@@ -76,9 +76,9 @@ class Vic3AssistantApp(ctk.CTk):
 
         self._update_window_title()
         w = int(ui_cfg.get("window_width", 480))
-        h = int(ui_cfg.get("window_height", 800))
+        h = int(ui_cfg.get("window_height", 820))
         self.geometry(f"{w}x{h}")
-        self.minsize(420, 620)
+        self.minsize(420, 640)
         self._always_on_top = bool(ui_cfg.get("always_on_top", False))
         self.attributes("-topmost", self._always_on_top)
 
@@ -134,6 +134,7 @@ class Vic3AssistantApp(ctk.CTk):
                 screenshots_dir=screenshots_dir,
                 on_log=self._on_agy_log,
                 router=self.router,
+                on_auto_cached=self._on_web_auto_cached,
             )
 
         voice_init_cfg = dict(voice_cfg)
@@ -264,6 +265,30 @@ class Vic3AssistantApp(ctk.CTk):
             command=self.save_last_qa_to_knowledge,
         )
         self.save_note_btn.grid(row=0, column=3, padx=(2, 8), pady=6)
+
+        # Compact persistent match setup row (country/faction, opponents, difficulty)
+        self.setup_label = ctk.CTkLabel(
+            session_bar,
+            text="🎯 本局配置: 未设定（直接语音说“这局选XX，对手有YY”或点右侧设置）",
+            font=ctk.CTkFont(size=11),
+            text_color="#cbd5e1",
+            anchor="w",
+            wraplength=340,
+            justify="left",
+        )
+        self.setup_label.grid(row=1, column=0, columnspan=3, padx=(10, 4), pady=(0, 6), sticky="ew")
+
+        self.edit_setup_btn = ctk.CTkButton(
+            session_bar,
+            text="🎯 配置",
+            width=74,
+            height=24,
+            fg_color="#334155",
+            hover_color="#475569",
+            font=ctk.CTkFont(size=11),
+            command=self._edit_campaign_setup_dialog,
+        )
+        self.edit_setup_btn.grid(row=1, column=3, padx=(2, 8), pady=(0, 6))
 
         # 2. Top status card
         top = ctk.CTkFrame(self, corner_radius=12)
@@ -465,11 +490,13 @@ class Vic3AssistantApp(ctk.CTk):
             max_turns=self._restore_turns,
             max_chars=self._restore_max_chars,
         )
+        saved_setup = self.history.get_campaign_setup()
         self.agy.switch_profile(
             system_prompt=self.current_profile.system_prompt,
             router=self.router,
             knowledge_dir=self.current_profile.knowledge_dir,
             history_context=restore_ctx,
+            campaign_setup=saved_setup or None,
             model=self.current_profile.model,
             effort=self.current_profile.effort,
         )
@@ -477,9 +504,40 @@ class Vic3AssistantApp(ctk.CTk):
             self.voice.set_whisper_prompt(self.current_profile.whisper_initial_prompt)
 
         self._restore_active_session_ui(inject_history=False)
+        deep_cnt = len(self.router.list_deep_guides())
         self.live_hint.configure(
-            text=f"已切换至【{self.current_profile.display_name}】· 加载 {len(self.router.cards)} 张本地攻略卡"
+            text=f"已切换至【{self.current_profile.display_name}】· {len(self.router.cards)} 张速查卡 + {deep_cnt} 篇深度战报"
         )
+
+    def _refresh_setup_label(self, setup_text: str) -> None:
+        if setup_text:
+            short = setup_text if len(setup_text) <= 44 else setup_text[:43] + "…"
+            self.setup_label.configure(text=f"🎯 本局配置: {short}", text_color="#fde68a")
+        else:
+            self.setup_label.configure(
+                text="🎯 本局配置: 未设定（语音说“这局选XX，对手有YY”自动记录）",
+                text_color="#94a3b8",
+            )
+
+    def _edit_campaign_setup_dialog(self) -> None:
+        if self._busy:
+            return
+        cur = self.history.get_campaign_setup()
+        hint = f"当前：{cur}\n" if cur else ""
+        dialog = ctk.CTkInputDialog(
+            text=f"{hint}输入【{self.current_profile.short_label}】本局配置（{self.current_profile.example_session_hint}，留空清空）：",
+            title="设置本局国家/对手配置",
+        )
+        raw = dialog.get_input()
+        if raw is None:
+            return
+        saved = self.history.set_campaign_setup(raw.strip())
+        self.agy.set_campaign_setup(saved or None)
+        self._refresh_setup_label(saved)
+        if saved:
+            self._append_system(f"已更新本局配置：{saved}（后续回答将重点围绕该配置与本地战报分析）")
+        else:
+            self._append_system("已清空本局配置。")
 
     # ---- Session Archive & Restore ----
 
@@ -492,11 +550,15 @@ class Vic3AssistantApp(ctk.CTk):
         self._clear_chat_box()
         active = self.history.get_active_session()
         messages = self.history.load_messages(limit=self._ui_load_messages)
+        saved_setup = self.history.get_campaign_setup()
+        self._refresh_setup_label(saved_setup)
         self._last_qa = self.history.get_last_turn()
+        deep_cnt = len(self.router.list_deep_guides())
 
         if messages:
+            setup_note = f"｜配置：{saved_setup}" if saved_setup else ""
             self._append_system(
-                f"【{self.current_profile.display_name}】已自动复原存档局「{active}」的最近 {len(messages)} 条对话记录（本地攻略 {len(self.router.cards)} 张）。"
+                f"【{self.current_profile.display_name}】已复原存档局「{active}」最近 {len(messages)} 条对话（{len(self.router.cards)} 张速查卡 + {deep_cnt} 篇深度战报{setup_note}）。"
             )
             for msg in messages:
                 ts = str(msg.get("timestamp", ""))[-8:] or "--:--:--"
@@ -514,9 +576,9 @@ class Vic3AssistantApp(ctk.CTk):
             else:
                 guide_line = f"• 按键盘左上角 Esc 下方 {self._rec_hk_label} 开始说话，再按一次（或说「结束」）发送"
             self._append_system(
-                f"【{self.current_profile.display_name}】存档局「{active}」已就绪（本地攻略库 {len(self.router.cards)} 张）。\n"
+                f"【{self.current_profile.display_name}】存档局「{active}」已就绪（{len(self.router.cards)} 张速查卡 + {deep_cnt} 篇深度战报）。\n"
                 f"{guide_line}\n"
-                f"• 录音中说「截图」或随时按 {self._shot_hk_label} 截取主屏；{self._listen_hk_label} 暂停/恢复麦克风"
+                f"• 开局先说「这局选XX，对手有YY」会自动锁定本局配置；录音中说「截图」或按 {self._shot_hk_label} 拍主屏"
             )
 
         if inject_history:
@@ -525,6 +587,7 @@ class Vic3AssistantApp(ctk.CTk):
                 max_chars=self._restore_max_chars,
             )
             self.agy.set_initial_history_context(restore_ctx)
+            self.agy.set_campaign_setup(saved_setup or None)
 
     def _on_session_selected(self, session_name: str) -> None:
         if self._busy:
@@ -764,10 +827,29 @@ class Vic3AssistantApp(ctk.CTk):
 
     # ---- Helium Query Pipeline ----
 
+    def _on_web_auto_cached(self, saved_path: Path) -> None:
+        self._enqueue_ui(
+            lambda p=saved_path: (
+                self._append_system(
+                    f"💾 已将本次联网查到的最新攻略自动缓存到本地 {p.name}（下次同类提问直接本地命中，省搜索省 Token）"
+                ),
+                self.live_hint.configure(
+                    text=f"已自动沉淀新攻略：{p.name}（本地共 {len(self.router.cards)} 张速查卡）"
+                ),
+            )
+        )
+
     def _send_to_helium(self, question: str) -> None:
         if self._busy:
             self._append_system("Helium 正在回复上一条问题，请稍候...")
             return
+
+        # Automatically capture campaign setup when player states country/opponents/difficulty
+        detected_setup = extract_campaign_setup_candidate(question)
+        if detected_setup:
+            saved_setup = self.history.set_campaign_setup(detected_setup)
+            self.agy.set_campaign_setup(saved_setup)
+            self._refresh_setup_label(saved_setup)
 
         self._busy = True
         self.tts.interrupt()

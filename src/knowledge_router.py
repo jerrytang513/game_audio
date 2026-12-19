@@ -407,6 +407,52 @@ class KnowledgeRouter:
         if isinstance(raw_cards, list):
             self.cards = [c for c in raw_cards if isinstance(c, dict)]
 
+    @property
+    def guides_dir(self) -> Path:
+        """Directory holding Tier-2 deep AAR/country guides read on-demand by the AI."""
+        if self._is_json_mode() or (self.path.exists() and self.path.is_file()):
+            return self.path.parent / "guides"
+        return self.path / "guides"
+
+    def list_deep_guides(self) -> list[tuple[str, str]]:
+        """Return [(filename, title)] for Tier-2 deep guides inside ``guides/``."""
+        gdir = self.guides_dir
+        if not gdir.is_dir():
+            return []
+        result: list[tuple[str, str]] = []
+        for md_path in sorted(gdir.glob("*.md"), key=lambda p: p.name.lower()):
+            if (
+                not md_path.is_file()
+                or md_path.name.lower() == "readme.md"
+                or md_path.name.startswith(".")
+            ):
+                continue
+            title = md_path.stem
+            try:
+                raw = md_path.read_text(encoding="utf-8-sig")
+                meta, body, _ = _parse_frontmatter(raw)
+                if meta.get("title"):
+                    title = str(meta["title"]).strip()
+                else:
+                    for line in body.splitlines():
+                        stripped = line.strip()
+                        if stripped.startswith("#"):
+                            title = stripped.lstrip("#").strip() or title
+                            break
+            except OSError:
+                pass
+            result.append((md_path.name, title[:28]))
+        return result
+
+    def format_deep_guides_index(self) -> str:
+        """Return a compact 1-line catalog of available Tier-2 local deep guides."""
+        guides = self.list_deep_guides()
+        if not guides:
+            return ""
+        gdir_abs = str(self.guides_dir.resolve())
+        items = "、".join(f"{fname}({title})" for fname, title in guides)
+        return f"[本地深度攻略目录(仅当参考知识不足时用文件工具读1篇)] {gdir_abs}：{items}"
+
     def _load_markdown_dir(self, root_dir: Path, seen_ids: set[str] | None = None) -> None:
         used_ids = seen_ids if seen_ids is not None else set()
         md_files = sorted(
@@ -417,6 +463,7 @@ class KnowledgeRouter:
                 and p.name.lower() != "readme.md"
                 and not p.name.startswith(".")
                 and not p.name.startswith("~")
+                and "guides" not in [part.lower() for part in p.relative_to(root_dir).parts[:-1]]
             ),
             key=lambda p: p.relative_to(root_dir).as_posix().lower(),
         )
@@ -556,20 +603,35 @@ class KnowledgeRouter:
             self._load()
             return file_path
 
+    _CONTEXT_BOOST_CUES = (
+        "开局", "前期", "中期", "后期", "套路", "策略", "思路", "规划", "发展",
+        "建什么", "造什么", "出什么", "点什么", "先干嘛", "怎么做", "怎么打",
+        "对手", "邻居", "破局", "运营", "建议", "方向", "改革", "扩张", "防御",
+        "宣战", "结盟", "附庸", "胜利", "路线", "打法", "配置", "局势", "复盘",
+    )
+
     def select(
         self,
         question: str,
         exclude_ids: set[str] | None = None,
+        context_hint: str | None = None,
     ) -> list[dict[str, Any]]:
         """Return up to ``max_cards_per_turn`` unseen cards matching the question.
 
         Uses 2-point phrase matching + 1-point keyword matching (plus safe
         title/content token fallback for frontmatter-less user Markdown notes).
+        When ``context_hint`` (e.g. saved ``campaign_setup`` with country/opponents)
+        is supplied and the question asks for strategy/gameplay advice, cards matching
+        ``context_hint`` get a gentle boost so the player's chosen country/faction guide
+        is prioritized automatically.
         Returns an empty list when no keywords match (zero token waste).
         """
         q_lower = question.strip().lower()
         if not q_lower:
             return []
+
+        hint_lower = (context_hint or "").strip().lower()
+        allow_hint = bool(hint_lower) and any(cue in q_lower for cue in self._CONTEXT_BOOST_CUES)
 
         with self._lock:
             if not self.cards:
@@ -598,6 +660,19 @@ class KnowledgeRouter:
                     if k and k not in matched_keywords and k in q_lower:
                         matched_keywords.add(k)
                         score += 1
+
+                # Gentle faction/opponent boost from persistent campaign_setup
+                if allow_hint:
+                    hint_bonus = 0
+                    for phrase in card.get("phrases_2pt", []):
+                        p = str(phrase).strip().lower()
+                        if p and p not in matched_phrases and p in hint_lower:
+                            hint_bonus += 2
+                    for kw in card.get("keywords_1pt", []):
+                        k = str(kw).strip().lower()
+                        if k and len(k) >= 2 and k not in matched_keywords and k in hint_lower:
+                            hint_bonus += 1
+                    score += min(hint_bonus, 3)
 
                 # Fallback matching for user-dropped plain .md notes without frontmatter
                 if card.get("_auto_keywords"):

@@ -42,6 +42,7 @@ from src.agy_client import (
     MockAgyClient,
     _compute_missing_tail,
     build_user_prompt,
+    detect_web_tool_call,
     extract_conversation_id,
     extract_final_response,
     extract_text_delta,
@@ -61,7 +62,7 @@ from src.game_profiles import (
     load_last_active_game,
     save_last_active_game,
 )
-from src.history_store import HistoryStore
+from src.history_store import HistoryStore, extract_campaign_setup_candidate
 from src.hotkeys import (
     GlobalHotkeyManager,
     format_hotkey_label,
@@ -1489,6 +1490,136 @@ class TestConfigAndModuleIntegrity(unittest.TestCase):
 
             sys.modules.pop("src.ui", None)
             sys.modules.pop("main", None)
+
+
+class TestThreeTierGuidesSetupAndAutoCache(unittest.TestCase):
+    """Tests 12 deep AAR guides (Tier-2), persistent campaign setup, and zero-token web auto-cache."""
+
+    def test_twelve_deep_guides_indexed_and_excluded_from_tier1(self) -> None:
+        expected_guides = {
+            "vic3": {
+                "version_pitfalls_1_9_plus.md",
+                "major_powers_aar.md",
+                "mid_minor_starts_aar.md",
+                "matchup_diplomacy_war_aar.md",
+            },
+            "stellaris": {
+                "version_pitfalls_4_0.md",
+                "meta_builds_aar.md",
+                "neighbors_war_matchups_aar.md",
+                "crisis_ship_counter_aar.md",
+            },
+            "civ6": {
+                "version_pitfalls_gs.md",
+                "sim_science_culture_civs_aar.md",
+                "domination_faith_civs_aar.md",
+                "neighbor_matchups_survival_aar.md",
+            },
+        }
+        for gid, filenames in expected_guides.items():
+            router = KnowledgeRouter(resolve_path(f"knowledge/{gid}"))
+            # Deep guides must NOT leak into Tier-1 cards
+            for card in router.cards:
+                self.assertNotIn("/guides/", str(card.get("source_path", "")).replace("\\", "/"))
+            deep_list = router.list_deep_guides()
+            self.assertEqual({name for name, _title in deep_list}, filenames)
+            idx_line = router.format_deep_guides_index()
+            self.assertIn("[本地深度攻略目录", idx_line)
+            for fname in filenames:
+                self.assertIn(fname, idx_line)
+
+    def test_campaign_setup_extraction_persistence_and_context_boost(self) -> None:
+        self.assertIsNotNone(extract_campaign_setup_candidate("这局选瑞典，对手有俄国和普鲁士"))
+        self.assertIsNotNone(extract_campaign_setup_candidate("开局选德国，神级难度，邻居是匈牙利"))
+        self.assertIsNone(extract_campaign_setup_candidate("你好呀"))
+        self.assertIsNone(extract_campaign_setup_candidate("为什么财政赤字"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store1 = HistoryStore(Path(tmp) / "vic3")
+            store1.create_session("瑞典1836")
+            saved = store1.set_campaign_setup("这局选瑞典，对手有俄国和普鲁士")
+            self.assertEqual(saved, "这局选瑞典，对手有俄国和普鲁士")
+
+            # Restart reloads campaign_setup cleanly
+            store2 = HistoryStore(Path(tmp) / "vic3")
+            self.assertEqual(store2.get_campaign_setup(), "这局选瑞典，对手有俄国和普鲁士")
+
+        # Campaign setup boosts faction card on strategy questions, NEVER on casual greeting
+        vic_router = KnowledgeRouter(resolve_path("knowledge/vic3"))
+        hits = vic_router.select("前十年先干嘛？怎么发展？", context_hint="这局选瑞典，对手有俄国和普鲁士")
+        self.assertTrue(any(c["id"] == "country_sweden" for c in hits))
+        self.assertEqual(vic_router.select("你好呀", context_hint="这局选瑞典，对手有俄国和普鲁士"), [])
+
+    def test_web_tool_detection_sticky_setup_and_zero_token_auto_cache(self) -> None:
+        self.assertEqual(
+            detect_web_tool_call({"event": "step_update", "step_update": {"tool_name": "google_search"}}),
+            "google_search",
+        )
+        self.assertEqual(
+            detect_web_tool_call(
+                {"event": "step_update", "step_update": {"tool_info": {"name": "read_url_content"}}}
+            ),
+            "read_url_content",
+        )
+        self.assertIsNone(
+            detect_web_tool_call({"event": "step_update", "step_update": {"tool_name": "view_file"}})
+        )
+
+        # Simulate a turn where Helium calls google_search -> Python auto-caches answer into saved/
+        fake_web_cli = (
+            "import json, sys\n"
+            "print(json.dumps({'event': 'init', 'init': {'conversation_id': 'w1'}}), flush=True)\n"
+            "for line in sys.stdin:\n"
+            "    msg = json.loads(line)\n"
+            "    content = msg['message']['content']\n"
+            "    if '冷门秘鲁玻利维亚' in content and '秘鲁玻利维亚开局先保联统' not in content:\n"
+            "        print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'tool', 'tool_name': 'google_search'}}), flush=True)\n"
+            "        print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': '秘鲁玻利维亚开局先保联统十年前别打智利，速吃黄金矿稳定财政。'}}), flush=True)\n"
+            "    else:\n"
+            "        has_setup = '[本局配置]' in content\n"
+            "        has_idx = '[本地深度攻略目录' in content\n"
+            "        has_cached = '秘鲁玻利维亚开局先保联统' in content\n"
+            "        print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': f'setup={has_setup};idx={has_idx};cached={has_cached}'}}), flush=True)\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            kb_dir = tmp_dir / "kb_vic3"
+            shutil.copytree(resolve_path("knowledge/vic3"), kb_dir)
+            router = KnowledgeRouter(kb_dir)
+            cached_events: list[Path] = []
+            cfg = dict(load_config()["agy"])
+            cfg.update(
+                {
+                    "knowledge_dir": str(kb_dir),
+                    "knowledge_path": str(kb_dir),
+                    "raw_log_path": str(tmp_dir / "logs" / "agy_raw.log"),
+                    "max_turns_per_session": 1,  # force recycle after turn 1 to test sticky setup + local cache hit
+                    "prewarm_after_reset": False,
+                    "auto_cache_web_answers": True,
+                }
+            )
+            client = AgyStreamClient(
+                cfg,
+                screenshots_dir=tmp_dir / "shots",
+                router=router,
+                on_auto_cached=cached_events.append,
+            )
+            self.addCleanup(client.close)
+            client.set_campaign_setup("这局选冷门秘鲁玻利维亚，对手是巴西")
+
+            with patch.object(client, "_build_command", return_value=[sys.executable, "-u", "-c", fake_web_cli]):
+                r1 = client.ask("冷门秘鲁玻利维亚怎么破局")
+                self.assertIn("保联统", r1)
+                self.assertTrue(client.last_turn_used_web)
+                self.assertEqual(len(cached_events), 1)
+                self.assertTrue(cached_events[0].exists())
+
+                time.sleep(0.15)  # allow background recycle (max_turns=1)
+
+                # Turn 2 starts fresh session -> retains sticky [本局配置], [本地深度攻略目录], AND hits auto-cached card locally!
+                r2 = client.ask("冷门秘鲁玻利维亚怎么破局")
+                self.assertEqual(r2, "setup=True;idx=True;cached=True")
+                self.assertFalse(client.last_turn_used_web)
 
 
 if __name__ == "__main__":

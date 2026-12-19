@@ -124,10 +124,12 @@ class HistoryStore:
                 fname = str(meta.get("file", "")).strip()
                 created_at = str(meta.get("created_at", "")).strip() or _now_iso()
                 updated_at = str(meta.get("updated_at", "")).strip() or created_at
+                campaign_setup = str(meta.get("campaign_setup", "")).strip()
             else:
                 fname = ""
                 created_at = _now_iso()
                 updated_at = created_at
+                campaign_setup = ""
 
             if not self._is_safe_child_filename(fname):
                 fname = self._allocate_filename_unlocked(clean_name, existing_files={m["file"] for m in parsed_sessions.values()})
@@ -136,6 +138,7 @@ class HistoryStore:
                 "file": fname,
                 "created_at": created_at,
                 "updated_at": updated_at,
+                "campaign_setup": campaign_setup,
             }
 
         if not parsed_sessions:
@@ -159,6 +162,7 @@ class HistoryStore:
                     "file": jsonl_file.name,
                     "created_at": now,
                     "updated_at": now,
+                    "campaign_setup": "",
                 }
         if DEFAULT_SESSION_NAME not in self._sessions:
             self._register_session_unlocked(DEFAULT_SESSION_NAME)
@@ -184,6 +188,7 @@ class HistoryStore:
                 "file": fname,
                 "created_at": now,
                 "updated_at": now,
+                "campaign_setup": "",
             }
         path = self._session_file_unlocked(name)
         if not path.exists():
@@ -238,6 +243,27 @@ class HistoryStore:
         """Return the currently active session name."""
         with self._lock:
             return self._active_session
+
+    def get_campaign_setup(self, session: str | None = None) -> str:
+        """Return the saved match setup (country/faction, opponents, difficulty) for a session."""
+        with self._lock:
+            target = self._normalize_session_name(session) if session is not None else self._active_session
+            meta = self._sessions.get(target)
+            if not meta:
+                return ""
+            return str(meta.get("campaign_setup", "")).strip()
+
+    def set_campaign_setup(self, setup_text: str, session: str | None = None) -> str:
+        """Persist match setup (country/faction, opponents, goal) for a session (<=140 chars)."""
+        cleaned = _compact_text(setup_text)[:140].strip()
+        with self._lock:
+            target = self._normalize_session_name(session) if session is not None else self._active_session
+            if target not in self._sessions:
+                self._register_session_unlocked(target)
+            self._sessions[target]["campaign_setup"] = cleaned
+            self._sessions[target]["updated_at"] = _now_iso()
+            self._save_index_unlocked()
+            return cleaned
 
     def create_session(self, name: str, switch: bool = True) -> str:
         """Create a new game campaign session (idempotent) and optionally switch to it."""
@@ -510,3 +536,38 @@ class HistoryStore:
         if len(result) > max_chars:
             result = _truncate(result, max_chars)
         return result or None
+
+
+_SETUP_TRIGGERS = (
+    "这局选",
+    "这把选",
+    "本局选",
+    "我选了",
+    "我选的",
+    "开局选",
+    "选的是",
+    "玩的是",
+    "我玩的",
+    "本局配置",
+    "开局配置",
+    "配置是",
+    "对手有",
+    "对手是",
+    "邻居是",
+    "邻居有",
+    "旁边是",
+    "旁边有",
+    "神级难度",
+    "铁人模式",
+)
+
+
+def extract_campaign_setup_candidate(text: str) -> str | None:
+    """Detect when the player states their match setup (country/faction, opponents, difficulty)."""
+    cleaned = _compact_text(text)
+    if len(cleaned) < 5 or len(cleaned) > 160:
+        return None
+    if any(trigger in cleaned for trigger in _SETUP_TRIGGERS):
+        return cleaned[:140]
+    return None
+
