@@ -13,5 +13,5 @@ pynput>=1.7.7
 edge-tts>=6.1.12
 pyttsx3>=2.90
 
-# Optional: High-accuracy Whisper backend (uncomment if desired)
-# faster-whisper>=1.0.3
+# High-accuracy offline Chinese speech recognition (CPU int8, no PyTorch/FFmpeg needed)
+faster-whisper>=1.1.0

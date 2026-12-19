@@ -44,7 +44,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "history_subdir": "vic3",
             "example_session_hint": "例如：瑞典1836、普鲁士统一",
             "whisper_initial_prompt": (
-                "维多利亚3 游戏术语：建筑部门、生活水平、利益集团、法律、赤字、关税、市场、省份、贸易中心、权力集团、民营化、金融区、庄园、瑞典、普鲁士。"
+                "请使用简体中文并加标点。维多利亚3 游戏术语：建筑部门、生活水平、利益集团、法律、赤字、消费税、关税、市场、省份、贸易中心、权力集团、民营化、金融区、庄园、吞吐量、道路维护、铁路、联统、瑞典、斯科讷、挪威、普鲁士、大清、日本、比利时。"
             ),
             "system_prompt": VIC3_SYSTEM_PROMPT,
         },
@@ -55,7 +55,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "history_subdir": "stellaris",
             "example_session_hint": "例如：联合国地球2200、虚拟飞升精铺",
             "whisper_initial_prompt": (
-                "群星 Stellaris 游戏术语：能量币、矿物、消费品、合金、凝聚力、影响力、帝国规模、宜居度、区划专业化、恒星基地、科研船、工程船、超空间航道、咽喉要道、战列舰、巡洋舰、护卫舰、电弧、裂解炮、舰载机、星海共同体、附庸、探索部、财政部、堡垒、飞升、虚拟飞升、纳米、灵能、基因重塑、铁心灭绝者、吞噬蜂群、大汗、灰蛊、堕落帝国、肃正协议、索林原虫、高维恶魔、赛塔娜、戴森云、电弧熔炉、巨型船坞、破碎之环、宇宙创生、突触凝练机。"
+                "请使用简体中文并加标点。群星 Stellaris 游戏术语：能量币、矿物、消费品、合金、凝聚力、影响力、帝国规模、宜居度、区划专业化、恒星基地、科研船、工程船、超空间航道、咽喉要道、战列舰、巡洋舰、护卫舰、电弧、裂解炮、舰载机、星海共同体、附庸、虚拟飞升、纳米、灵能、基因重塑、铁心灭绝者、吞噬蜂群、大汗、堕落帝国、天灾、戴森云、电弧熔炉。"
             ),
             "system_prompt": STELLARIS_SYSTEM_PROMPT,
         },
@@ -66,7 +66,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "history_subdir": "civ6",
             "example_session_hint": "例如：德国神标飞天、俄罗斯极光文化",
             "whisper_initial_prompt": (
-                "文明6 风云变幻 游戏术语：坐城、移民、蛮族、尤里卡、鼓舞、相邻加成、拍下锁区、水渠、水坝、工业区、总督、马格努斯、老马、平伽拉、阿玛尼、政体、政策卡、封建主义、城邦、宗主国、使者、黄金时代、雄伟壮丽、自由探索、忠诚度、宜居度、破城槌、攻城塔、劫掠、宇航中心、系外行星、国家公园、摇滚乐队、汉萨、极光之舞、职业道德、巴比伦、秦始皇、匈牙利、神标。"
+                "请使用简体中文并加标点。文明6 风云变幻 游戏术语：神级、神标、抢宗教、发教、万神殿、垄断与公司、行业、大商人、坐城、移民、开拓者、建造者、蛮族、尤里卡、鼓舞、相邻加成、奇观、水渠、水坝、工业区、学院、圣地、商业中心、总督、马格努斯、老马、平伽拉、政体、政策卡、封建主义、城邦、宗主国、黄金时代、雄伟壮丽、忠诚度、宜居度、汉萨、极光之舞、职业道德、巴比伦、秦始皇、匈牙利、德国、俄罗斯。"
             ),
             "system_prompt": CIV6_SYSTEM_PROMPT,
         },
@@ -92,10 +92,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "voice": {
         "enabled": True,
         "wake_by_voice": False,
-        "engine": "vosk",
+        "engine": "faster-whisper",
         "vosk_model_dir": "models/vosk-model-small-cn-0.22",
         "vosk_model_url": "https://alphacephei.com/vosk/models/vosk-model-small-cn-0.22.zip",
         "whisper_model_size": "small",
+        "whisper_device": "cpu",
+        "whisper_compute_type": "int8",
+        "whisper_beam_size": 3,
+        "whisper_vad_filter": True,
         "sample_rate": 16000,
         "input_device": None,
         "start_keywords": ["开始", "开始提问", "开始录音"],

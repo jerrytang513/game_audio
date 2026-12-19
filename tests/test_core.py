@@ -83,7 +83,11 @@ from src.hotkeys import (
 )
 from src.knowledge_router import KnowledgeRouter, sanitize_filename
 from src.screen_capture import ScreenCapturer
-from src.voice_engine import VoiceCommandStateMachine, VoiceListener
+from src.voice_engine import (
+    VoiceCommandStateMachine,
+    VoiceListener,
+    clean_whisper_transcript,
+)
 
 
 # =============================================================================
@@ -1182,6 +1186,76 @@ class TestVoiceEngineAndHotkeys(unittest.TestCase):
         self.assertFalse(listener._is_effectively_muted())
         listener.set_paused(True)
 
+    def test_whisper_async_transcription_tail_flush_and_vosk_fallback(self) -> None:
+        # 1. Punctuated stop-keyword stripping
+        self.assertEqual(
+            clean_whisper_transcript("那我现在在打神级，我能否抢得到宗教，结束。", ["结束", "发送"]),
+            "那我现在在打神级，我能否抢得到宗教",
+        )
+        self.assertEqual(
+            clean_whisper_transcript("  请问垄断与公司模式是干嘛的？ ", ["结束"]),
+            "请问垄断与公司模式是干嘛的？",
+        )
+        self.assertEqual(clean_whisper_transcript("   ", ["结束"]), "")
+
+        # 2. Async faster-whisper transcription flushes tail _audio_q chunks into PCM and invokes on_transcribing
+        done_event = threading.Event()
+        transcribing_hits: list[bool] = []
+        stopped: list[str] = []
+        statuses: list[str] = []
+        seen_pcm_lengths: list[int] = []
+
+        listener = VoiceListener(
+            voice_cfg={
+                "enabled": True,
+                "engine": "faster-whisper",
+                "sample_rate": 16000,
+                "whisper_device": "cpu",
+                "whisper_compute_type": "int8",
+                "stop_keywords": ["结束"],
+            },
+            model_dir=Path("/tmp/unused_vosk"),
+            on_start_record=lambda: None,
+            on_stop_record=lambda t: (stopped.append(t), done_event.set()),
+            on_screenshot=lambda: None,
+            on_partial_text=lambda _t: None,
+            on_level=lambda _v: None,
+            on_status=lambda s: statuses.append(s),
+            on_transcribing=lambda: transcribing_hits.append(True),
+        )
+
+        def _fake_whisper(pcm_bytes: bytes) -> str:
+            seen_pcm_lengths.append(len(pcm_bytes))
+            return "那我现在在打神级，能否抢得到宗教？"
+
+        with patch.object(listener, "_transcribe_whisper", side_effect=_fake_whisper):
+            listener.toggle_manual_recording()
+            self.assertTrue(listener.is_recording)
+            # 0.25s already buffered + 0.15s still sitting in _audio_q when stop key is pressed
+            listener._pcm_buffer.extend(b"\x01\x00" * 4000)
+            listener._audio_q.put(b"\x02\x00" * 2400)
+            listener._last_partial = "大这个神级厂的到宗教"
+            listener.toggle_manual_recording()
+            self.assertTrue(done_event.wait(timeout=3.0))
+
+        self.assertEqual(transcribing_hits, [True])
+        self.assertEqual(seen_pcm_lengths, [(4000 + 2400) * 2])
+        self.assertEqual(stopped, ["那我现在在打神级，能否抢得到宗教？"])
+
+        # 3. Missing faster-whisper gracefully marks unavailable and falls back to Vosk text
+        done_event.clear()
+        stopped.clear()
+        with patch.object(listener, "_transcribe_whisper", side_effect=ImportError("no module faster_whisper")):
+            listener.toggle_manual_recording()
+            listener._pcm_buffer.extend(b"\x01\x00" * 4000)
+            listener._last_partial = "如何解决亏钱"
+            listener.toggle_manual_recording()
+            self.assertTrue(done_event.wait(timeout=3.0))
+
+        self.assertTrue(listener._whisper_unavailable)
+        self.assertEqual(stopped, ["如何解决亏钱"])
+        self.assertTrue(any("回退" in s for s in statuses))
+
     def test_grave_hotkey_helpers_normalization_and_labels(self) -> None:
         for alias in ("`", "~", "·", "grave", "backtick", "tilde", "oem_3", "vk_oem_3", "<grave>"):
             self.assertTrue(is_grave_binding(alias), f"Expected grave binding: {alias!r}")
@@ -1372,6 +1446,10 @@ class TestConfigAndModuleIntegrity(unittest.TestCase):
         self.assertEqual(cfg["agy"]["turn_timeout_seconds"], 90)
         self.assertEqual(cfg["agy"]["knowledge_path"], "knowledge/vic3")
         self.assertIs(cfg["voice"]["wake_by_voice"], False)
+        self.assertEqual(cfg["voice"]["engine"], "faster-whisper")
+        self.assertEqual(cfg["voice"]["whisper_model_size"], "small")
+        self.assertEqual(cfg["voice"]["whisper_device"], "cpu")
+        self.assertEqual(cfg["voice"]["whisper_compute_type"], "int8")
         self.assertEqual(cfg["voice"]["cue_volume"], 0.18)
         self.assertEqual(cfg["hotkeys"]["toggle_record"], "`")
         self.assertEqual(cfg["screenshot"]["max_width"], 1440)

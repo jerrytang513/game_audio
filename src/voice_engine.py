@@ -18,6 +18,22 @@ def normalize_cn_text(text: str) -> str:
     return "".join(text.split())
 
 
+_TRAILING_PUNCT = "。！？，、；：,.!?;: \t\r\n"
+
+
+def clean_whisper_transcript(text: str, stop_keywords: list[str]) -> str:
+    """Clean Whisper Chinese output and strip trailing stop keywords even when punctuated."""
+    cleaned = " ".join((text or "").split()).strip()
+    if not cleaned:
+        return ""
+    stripped_tail = cleaned.rstrip(_TRAILING_PUNCT)
+    for kw in sorted(stop_keywords, key=len, reverse=True):
+        if kw and stripped_tail.endswith(kw):
+            stripped_tail = stripped_tail[: -len(kw)].rstrip(_TRAILING_PUNCT)
+            return stripped_tail
+    return cleaned
+
+
 def find_keyword(text: str, keywords: list[str]) -> tuple[int, str] | None:
     """Return (earliest_index, matched_keyword) preferring longer keywords on ties."""
     best: tuple[int, str] | None = None
@@ -214,10 +230,13 @@ def ensure_vosk_model(
 
 
 class VoiceListener:
-    """Offline microphone recognizer using sounddevice + Vosk (+ optional faster-whisper).
+    """Offline microphone recognizer using sounddevice + Vosk + faster-whisper (high-accuracy Chinese).
 
     In hotkey mode (`wake_by_voice=False`, default), idle PCM audio is discarded without
-    running Vosk decoding (~0% idle CPU, zero false triggers).
+    running Vosk decoding (~0% idle CPU, zero false triggers). While recording, Vosk
+    provides live preview + instant '截图'/'结束' voice triggers, and on stop the full
+    captured PCM buffer is transcribed asynchronously by faster-whisper (CPU int8) with
+    per-game Simplified Chinese terminology prompts, falling back cleanly to Vosk if needed.
     """
 
     def __init__(
@@ -231,6 +250,7 @@ class VoiceListener:
         on_level: Callable[[float], None],
         on_status: Callable[[str], None],
         on_cancel_record: Callable[[], None] | None = None,
+        on_transcribing: Callable[[], None] | None = None,
     ) -> None:
         self.cfg = voice_cfg
         self.model_dir = model_dir
@@ -241,12 +261,19 @@ class VoiceListener:
         self.on_level = on_level
         self.on_status = on_status
         self.on_cancel_record = on_cancel_record or (lambda: None)
+        self.on_transcribing = on_transcribing or (lambda: None)
 
         self.sample_rate = int(voice_cfg.get("sample_rate", 16000))
-        self.engine = str(voice_cfg.get("engine", "vosk")).lower()
+        self.engine = str(voice_cfg.get("engine", "faster-whisper")).strip().lower()
         self.wake_by_voice = bool(voice_cfg.get("wake_by_voice", False))
         self.max_record_seconds = float(voice_cfg.get("max_record_seconds", 30))
         self.tts_cooldown_seconds = float(voice_cfg.get("tts_cooldown_seconds", 0.25))
+        self.whisper_model_size = str(voice_cfg.get("whisper_model_size", "small")).strip() or "small"
+        self.whisper_device = str(voice_cfg.get("whisper_device", "cpu")).strip().lower() or "cpu"
+        self.whisper_compute_type = str(voice_cfg.get("whisper_compute_type", "int8")).strip().lower() or "int8"
+        self.whisper_beam_size = max(1, int(voice_cfg.get("whisper_beam_size", 3)))
+        self.whisper_vad_filter = bool(voice_cfg.get("whisper_vad_filter", True))
+        self._max_pcm_bytes = int(self.sample_rate * 2 * max(self.max_record_seconds + 2.0, 10.0))
 
         self.sm = VoiceCommandStateMachine(
             start_keywords=list(voice_cfg.get("start_keywords", ["开始"])),
@@ -266,11 +293,14 @@ class VoiceListener:
         self._last_partial: str = ""
         self._pcm_buffer: bytearray = bytearray()
         self._lock = threading.Lock()
+        self._whisper_lock = threading.Lock()
         self._whisper_model: Any = None
+        self._whisper_unavailable: bool = False
+        self._whisper_active_device: str = self.whisper_device
         self._whisper_prompt: str = str(
             voice_cfg.get(
                 "whisper_initial_prompt",
-                "维多利亚3 游戏术语：建筑部门、生活水平、利益集团、法律、赤字、关税、市场、省份、贸易中心、瑞典、普鲁士。",
+                "请使用简体中文并加标点。维多利亚3 游戏术语：建筑部门、生活水平、利益集团、法律、赤字、关税、市场、省份、贸易中心、瑞典、普鲁士。",
             )
         )
 
@@ -302,6 +332,17 @@ class VoiceListener:
                 self._audio_q.get_nowait()
             except queue.Empty:
                 break
+
+    def _flush_audio_queue_into_pcm(self) -> None:
+        """Drain remaining queued microphone frames into `_pcm_buffer` so tail words aren't clipped."""
+        while True:
+            try:
+                chunk = self._audio_q.get_nowait()
+            except queue.Empty:
+                break
+            if chunk and len(self._pcm_buffer) < self._max_pcm_bytes:
+                remaining = self._max_pcm_bytes - len(self._pcm_buffer)
+                self._pcm_buffer.extend(chunk[:remaining])
 
     def set_paused(self, paused: bool) -> None:
         """Pause or resume voice recognition by user action. Aborts any active recording cleanly."""
@@ -345,12 +386,12 @@ class VoiceListener:
                 self._last_partial = ""
                 action = "start"
             else:
+                self._flush_audio_queue_into_pcm()
                 text_to_send = self.sm.stop_manual_recording(self._last_partial)
                 self._last_partial = ""
                 pcm_copy = bytes(self._pcm_buffer)
                 self._pcm_buffer.clear()
                 self._need_recognizer_reset = True
-                self._drain_audio_queue()
                 action = "stop"
 
         if action == "start":
@@ -368,39 +409,125 @@ class VoiceListener:
     def stop(self) -> None:
         self._stop_event.set()
 
+    def _should_use_whisper(self, pcm_bytes: bytes) -> bool:
+        min_bytes = int(self.sample_rate * 2 * 0.2)
+        return (
+            self.engine == "faster-whisper"
+            and not self._whisper_unavailable
+            and len(pcm_bytes) >= min_bytes
+        )
+
     def _emit_question(self, vosk_text: str, pcm_bytes: bytes) -> None:
-        final_text = vosk_text
-        if self.engine == "faster-whisper" and pcm_bytes:
+        if not self._should_use_whisper(pcm_bytes):
+            self.on_stop_record(vosk_text)
+            return
+
+        # Run Whisper transcription off the UI/audio thread so the window never freezes
+        self.on_transcribing()
+
+        def _worker() -> None:
+            final_text = vosk_text
             try:
                 whisper_text = self._transcribe_whisper(pcm_bytes)
                 if whisper_text:
                     final_text = whisper_text
+            except ImportError:
+                self._whisper_unavailable = True
+                self.on_status("未安装 faster-whisper，已自动回退到 Vosk 识别")
             except Exception as exc:
                 self.on_status(f"Whisper 识别回退到 Vosk: {exc}")
-        self.on_stop_record(final_text)
+            self.on_stop_record(final_text)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _ensure_whisper_model(self, force_cpu: bool = False) -> Any:
+        """Load and cache the `faster-whisper` model (must be called under `self._whisper_lock`)."""
+        from faster_whisper import WhisperModel
+
+        if self._whisper_model is not None and not force_cpu:
+            return self._whisper_model
+
+        size = self.whisper_model_size
+        device = "cpu" if force_cpu else self.whisper_device
+        compute_type = "int8" if device == "cpu" else self.whisper_compute_type
+
+        self.on_status(f"正在加载高精度语音模型 Whisper ({size} / {device})，首次运行将自动下载...")
+        try:
+            self._whisper_model = WhisperModel(size, device=device, compute_type=compute_type)
+            self._whisper_active_device = device
+        except Exception as exc:
+            if device != "cpu":
+                self.on_status(f"Whisper {device} 不可用，自动切换 CPU int8 模式...")
+                self._whisper_model = WhisperModel(size, device="cpu", compute_type="int8")
+                self._whisper_active_device = "cpu"
+            else:
+                raise exc
+
+        self.on_status(
+            f"高精度语音就绪 (Whisper {size})：按 Esc 下方「` / ·」键开始或结束录音"
+            if not self.wake_by_voice
+            else f"高精度语音就绪 (Whisper {size})：说「开始」「结束」「截图」或按 Esc 下方 ` 键"
+        )
+        return self._whisper_model
+
+    def _prewarm_whisper_async(self) -> None:
+        if self.engine != "faster-whisper" or self._whisper_unavailable:
+            return
+
+        def _warm() -> None:
+            try:
+                with self._whisper_lock:
+                    if not self._stop_event.is_set() and self._whisper_model is None:
+                        self._ensure_whisper_model()
+            except ImportError:
+                self._whisper_unavailable = True
+                self.on_status("未检测到 faster-whisper，当前使用内置 Vosk 离线识别")
+            except Exception as exc:
+                self.on_status(f"Whisper 后台预加载失败（将回退 Vosk）: {exc}")
+
+        threading.Thread(target=_warm, daemon=True).start()
+
+    def _run_whisper_decode(self, model: Any, audio: Any, prompt: str, use_vad: bool) -> str:
+        kwargs: dict[str, Any] = {
+            "language": "zh",
+            "beam_size": self.whisper_beam_size,
+            "initial_prompt": prompt,
+            "condition_on_previous_text": False,
+            "vad_filter": use_vad,
+        }
+        if use_vad:
+            kwargs["vad_parameters"] = {
+                "min_silence_duration_ms": 300,
+                "speech_pad_ms": 250,
+            }
+        segments, _info = model.transcribe(audio, **kwargs)
+        return "".join(seg.text for seg in segments).strip()
 
     def _transcribe_whisper(self, pcm_bytes: bytes) -> str:
         import numpy as np
-        from faster_whisper import WhisperModel
-
-        if self._whisper_model is None:
-            size = str(self.cfg.get("whisper_model_size", "small"))
-            self.on_status(f"正在加载 faster-whisper ({size})...")
-            self._whisper_model = WhisperModel(size, device="auto", compute_type="int8")
 
         audio = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        duration_sec = len(audio) / float(self.sample_rate) if self.sample_rate > 0 else 0.0
         with self._lock:
             prompt = self._whisper_prompt
-        segments, _info = self._whisper_model.transcribe(
-            audio,
-            language="zh",
-            initial_prompt=prompt,
-        )
-        text = "".join(seg.text for seg in segments).strip()
-        for kw in sorted(self.sm.stop_keywords, key=len, reverse=True):
-            if text.endswith(kw):
-                text = text[: -len(kw)].strip()
-        return text
+
+        with self._whisper_lock:
+            model = self._ensure_whisper_model()
+            try:
+                raw_text = self._run_whisper_decode(model, audio, prompt, self.whisper_vad_filter)
+            except Exception:
+                if self._whisper_active_device != "cpu":
+                    # Runtime CUDA/cuDNN DLL failure fallback to safe CPU int8
+                    model = self._ensure_whisper_model(force_cpu=True)
+                    raw_text = self._run_whisper_decode(model, audio, prompt, self.whisper_vad_filter)
+                else:
+                    raise
+
+            # If aggressive VAD stripped a short utterance, retry once without VAD
+            if not raw_text and self.whisper_vad_filter and duration_sec >= 0.4:
+                raw_text = self._run_whisper_decode(model, audio, prompt, False)
+
+        return clean_whisper_transcript(raw_text, self.sm.stop_keywords)
 
     def _run_loop(self) -> None:
         try:
@@ -421,6 +548,9 @@ class VoiceListener:
             self.on_status(f"语音引擎初始化失败（仍可使用打字输入）: {exc}")
             return
 
+        if self.engine == "faster-whisper":
+            self._prewarm_whisper_async()
+
         def _audio_cb(indata: Any, _frames: int, _time_info: Any, status: Any) -> None:
             if status:
                 return
@@ -435,7 +565,11 @@ class VoiceListener:
             else:
                 self.on_level(0.0)
 
-        if self.wake_by_voice:
+        if self.engine == "faster-whisper":
+            self.on_status(
+                f"语音就绪（正在后台预热 Whisper {self.whisper_model_size}）：按 Esc 下方「` / ·」键开始或结束录音"
+            )
+        elif self.wake_by_voice:
             self.on_status("离线语音就绪：说「开始」「结束」「截图」或按 Esc 下方 ` 键")
         else:
             self.on_status("离线语音就绪：按 Esc 下方「` / ·」键开始或结束录音（录音中可说「截图」或「结束」）")
@@ -476,8 +610,9 @@ class VoiceListener:
                         if not self.wake_by_voice and not self.sm.recording:
                             continue
 
-                        if self.sm.recording:
-                            self._pcm_buffer.extend(data)
+                        if self.sm.recording and len(self._pcm_buffer) < self._max_pcm_bytes:
+                            remaining = self._max_pcm_bytes - len(self._pcm_buffer)
+                            self._pcm_buffer.extend(data[:remaining])
 
                         if recognizer.AcceptWaveform(data):
                             res = json.loads(recognizer.Result())
@@ -497,6 +632,7 @@ class VoiceListener:
                                 self._pcm_buffer.clear()
                                 pending_actions.append((action, payload, b""))
                             elif action == "stop_record":
+                                self._flush_audio_queue_into_pcm()
                                 pcm_copy = bytes(self._pcm_buffer)
                                 self._pcm_buffer.clear()
                                 self._need_recognizer_reset = True
@@ -527,6 +663,7 @@ class VoiceListener:
                 and self._record_started_at > 0
                 and (time.monotonic() - self._record_started_at) >= self.max_record_seconds
             ):
+                self._flush_audio_queue_into_pcm()
                 timed_out_text = self.sm.stop_manual_recording(self._last_partial)
                 self._last_partial = ""
                 pcm_copy = bytes(self._pcm_buffer)

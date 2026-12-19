@@ -173,6 +173,7 @@ class Vic3AssistantApp(ctk.CTk):
         if self.current_profile.whisper_initial_prompt:
             voice_init_cfg["whisper_initial_prompt"] = self.current_profile.whisper_initial_prompt
 
+        self._stop_cue_played = False
         model_dir = resolve_path(str(voice_cfg.get("vosk_model_dir", "models/vosk-model-small-cn-0.22")))
         self.voice = VoiceListener(
             voice_cfg=voice_init_cfg,
@@ -184,6 +185,7 @@ class Vic3AssistantApp(ctk.CTk):
             on_level=self._on_mic_level,
             on_status=self._on_status_message,
             on_cancel_record=self._on_voice_cancel,
+            on_transcribing=self._on_voice_transcribing,
         )
 
         self.hotkeys = GlobalHotkeyManager(
@@ -837,14 +839,23 @@ class Vic3AssistantApp(ctk.CTk):
 
     def _on_voice_start(self) -> None:
         self.tts.interrupt()
+        self._stop_cue_played = False
         play_cue("start", self._beep_enabled, volume=self._cue_volume)
         self._enqueue_ui(self._ui_recording_started)
 
-    def _on_voice_stop(self, transcript: str) -> None:
+    def _on_voice_transcribing(self) -> None:
+        self._stop_cue_played = True
         play_cue("stop", self._beep_enabled, volume=self._cue_volume)
+        self._enqueue_ui(self._ui_transcribing)
+
+    def _on_voice_stop(self, transcript: str) -> None:
+        if not self._stop_cue_played:
+            play_cue("stop", self._beep_enabled, volume=self._cue_volume)
+        self._stop_cue_played = False
         self._enqueue_ui(lambda t=transcript: self._ui_recording_stopped(t))
 
     def _on_voice_cancel(self) -> None:
+        self._stop_cue_played = False
         self._enqueue_ui(self._ui_recording_cancelled)
 
     def _on_voice_screenshot(self) -> None:
@@ -871,6 +882,16 @@ class Vic3AssistantApp(ctk.CTk):
             hover_color="#b91c1c",
         )
         self.live_hint.configure(text="请说出你的问题（中途可说「截图」拍主屏）...")
+
+    def _ui_transcribing(self) -> None:
+        self.record_btn.configure(
+            text=f"🎙️ 录音 ({self._rec_hk_label})",
+            fg_color="#1f6aa5",
+            hover_color="#144870",
+        )
+        self.mic_bar.set(0.0)
+        self._set_status_badge("🟣 正在高精度识别语音 (Whisper)...", "#c084fc")
+        self.live_hint.configure(text="正在用 Whisper 高精度转写刚才的提问...")
 
     def _ui_recording_cancelled(self) -> None:
         self.record_btn.configure(

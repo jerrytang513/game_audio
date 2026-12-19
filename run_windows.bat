@@ -19,7 +19,7 @@ if not exist ".venv" (
 call .venv\Scripts\activate.bat
 
 echo [2/3] 检查并更新依赖...
-pip install -q -r requirements.txt
+pip install -q --prefer-binary -r requirements.txt
 if errorlevel 1 (
     echo [提示] 依赖更新失败（可能离线），尝试使用已有环境直接启动...
 )
