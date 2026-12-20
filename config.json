@@ -65,18 +65,7 @@
     "screenshot_keywords": ["截图", "截屏", "看屏幕", "看画面"],
     "beep_feedback": true,
     "cue_volume": 0.18,
-    "tts_cooldown_seconds": 0.25,
     "max_record_seconds": 30
-  },
-  "tts": {
-    "enabled": false,
-    "engine": "auto",
-    "voice": "zh-CN-XiaoxiaoNeural",
-    "rate": "+10%",
-    "volume": "+0%",
-    "sapi_rate": 195,
-    "sapi_volume": 0.9,
-    "edge_timeout_seconds": 10
   },
   "history": {
     "save_dir": "history",
@@ -111,7 +100,6 @@
     "window_width": 480,
     "window_height": 820,
     "always_on_top": false,
-    "tts_enabled": false,
     "font_family": "auto",
     "font_size": 15
   }

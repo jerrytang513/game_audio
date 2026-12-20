@@ -50,9 +50,6 @@ from src.agy_client import (
 )
 from src.audio_feedback import (
     AudioCuePlayer,
-    LocalTTS,
-    VoiceSpeaker,
-    clean_text_for_speech,
     play_cue,
     synthesize_cue,
 )
@@ -68,11 +65,13 @@ from src.game_profiles import (
     build_game_profiles,
     format_model_short_name,
     load_last_active_game,
+    load_saved_input_device,
     load_saved_model_selection,
     load_saved_monitor_index,
     load_saved_overlay_anchor,
     load_saved_overlay_enabled,
     match_model_preset_label,
+    save_input_device,
     save_last_active_game,
     save_model_selection,
     save_monitor_index,
@@ -112,9 +111,14 @@ from src.screen_capture import (
     select_monitor_index,
 )
 from src.voice_engine import (
+    AudioInputDevice,
     VoiceCommandStateMachine,
     VoiceListener,
     clean_whisper_transcript,
+    list_input_devices,
+    resample_pcm16_mono,
+    resolve_input_device,
+    select_input_devices,
 )
 from src import win32_overlay
 
@@ -616,190 +620,6 @@ class TestAudioFeedbackAndTTS(unittest.TestCase):
             self.assertFalse(player.enabled)
             self.assertAlmostEqual(player.volume, 0.12)
 
-    def test_clean_text_for_speech_markdown_and_english_parentheses(self) -> None:
-        raw = (
-            "### 瑞典开局建议\n"
-            "- 点 **F3 建筑**（Construction Sectors）先造 `铁矿`（Iron Mine）[1]\n"
-            "- 关注生活水平(SoL / Standard of Living)，版本（1.9+）按 (Alt+1) 生产透镜\n"
-            "详见 [维基攻略](https://vic3.paradoxwikis.com/Sweden) https://example.com"
-        )
-        cleaned = clean_text_for_speech(raw)
-        for forbidden in ("###", "**", "`", "[1]", "http", "Construction Sectors", "Iron Mine", "SoL"):
-            self.assertNotIn(forbidden, cleaned)
-        self.assertIn("瑞典开局建议", cleaned)
-        self.assertIn("F3 建筑", cleaned)
-        self.assertIn("铁矿", cleaned)
-        self.assertIn("1.9+", cleaned)
-        self.assertIn("Alt+1", cleaned)
-        self.assertIn("维基攻略", cleaned)
-
-    def test_voice_speaker_edge_order_and_sapi_mode(self) -> None:
-        self.assertIs(LocalTTS, VoiceSpeaker)
-
-        # 1. Edge mode: on_speaking_changed(True) must fire ONLY after synthesis, right before playback
-        timeline: list[str] = []
-        speaker = VoiceSpeaker(
-            enabled=True,
-            engine="edge",
-            voice="zh-CN-YunxiNeural",
-            on_speaking_changed=lambda s: timeline.append(f"speaking:{s}"),
-        )
-        self.addCleanup(speaker.stop)
-
-        def fake_synth(text: str, _cancel: threading.Event) -> bytes:
-            timeline.append(f"synth:{text}")
-            return b"FAKE_MP3"
-
-        def fake_play(_mp3: bytes, _cancel: threading.Event) -> None:
-            timeline.append("play")
-
-        with patch.object(speaker, "_synthesize_edge_audio", side_effect=fake_synth), patch.object(
-            speaker, "_play_mp3_bytes", side_effect=fake_play
-        ):
-            speaker.speak("**先建铁矿**（Iron Mine）")
-            self.assertTrue(speaker.wait_until_idle(timeout=3.0))
-
-        self.assertEqual(timeline, ["synth:先建铁矿", "speaking:True", "play", "speaking:False"])
-        self.assertEqual(speaker.active_engine, "edge")
-        self.assertFalse(speaker.is_speaking)
-
-        # 2. Pure SAPI mode
-        sapi_events: list[bool] = []
-        fake_engine = MagicMock()
-        sapi_speaker = VoiceSpeaker(
-            enabled=True,
-            engine="sapi",
-            on_speaking_changed=sapi_events.append,
-        )
-        self.addCleanup(sapi_speaker.stop)
-
-        with patch.object(sapi_speaker, "_init_sapi_engine", return_value=fake_engine):
-            sapi_speaker.speak("按 `F2` 调税率")
-            self.assertTrue(sapi_speaker.wait_until_idle(timeout=3.0))
-
-        fake_engine.say.assert_called_once_with("按 F2 调税率")
-        fake_engine.runAndWait.assert_called_once()
-        self.assertEqual(sapi_events, [True, False])
-        self.assertEqual(sapi_speaker.active_engine, "sapi")
-
-    def test_voice_speaker_auto_fallback_from_edge_to_sapi(self) -> None:
-        # Case A: edge-tts ImportError -> fallback to SAPI
-        events_a: list[bool] = []
-        statuses_a: list[str] = []
-        fake_engine_a = MagicMock()
-        sp_a = VoiceSpeaker(
-            enabled=True,
-            engine="auto",
-            on_speaking_changed=events_a.append,
-            on_status=statuses_a.append,
-        )
-        self.addCleanup(sp_a.stop)
-
-        with patch.object(sp_a, "_synthesize_edge_audio", side_effect=ImportError("no edge_tts")), patch.object(
-            sp_a, "_init_sapi_engine", return_value=fake_engine_a
-        ):
-            sp_a.speak("测试缺包降级")
-            self.assertTrue(sp_a.wait_until_idle(timeout=3.0))
-
-        fake_engine_a.say.assert_called_once_with("测试缺包降级")
-        self.assertEqual(events_a, [True, False])
-        self.assertEqual(sp_a.active_engine, "sapi")
-        self.assertTrue(any("SAPI" in s for s in statuses_a))
-
-        # Case B: edge-tts network timeout -> fallback to SAPI
-        events_b: list[bool] = []
-        fake_engine_b = MagicMock()
-        sp_b = VoiceSpeaker(
-            enabled=True,
-            engine="auto",
-            on_speaking_changed=events_b.append,
-        )
-        self.addCleanup(sp_b.stop)
-
-        with patch.object(sp_b, "_synthesize_edge_audio", side_effect=TimeoutError("network down")), patch.object(
-            sp_b, "_init_sapi_engine", return_value=fake_engine_b
-        ):
-            sp_b.speak("测试断网降级")
-            self.assertTrue(sp_b.wait_until_idle(timeout=3.0))
-
-        fake_engine_b.say.assert_called_once_with("测试断网降级")
-        self.assertEqual(events_b, [True, False])
-        self.assertEqual(sp_b.active_engine, "sapi")
-
-    def test_voice_speaker_interrupt_during_playback_and_during_synthesis(self) -> None:
-        # 1. Interrupt during active playback cuts playback immediately & guarantees False callback
-        events: list[bool] = []
-        playback_started = threading.Event()
-        playback_cancelled = threading.Event()
-
-        sp = VoiceSpeaker(
-            enabled=True,
-            engine="edge",
-            on_speaking_changed=events.append,
-        )
-        self.addCleanup(sp.stop)
-
-        def slow_play(_mp3: bytes, cancel_event: threading.Event) -> None:
-            playback_started.set()
-            if cancel_event.wait(timeout=3.0):
-                playback_cancelled.set()
-
-        with patch.object(sp, "_synthesize_edge_audio", return_value=b"MP3"), patch.object(
-            sp, "_play_mp3_bytes", side_effect=slow_play
-        ):
-            sp.speak("一段很长的策略说明")
-            self.assertTrue(playback_started.wait(timeout=2.0))
-            self.assertTrue(sp.is_speaking)
-
-            t0 = time.monotonic()
-            sp.interrupt()
-            self.assertTrue(sp.wait_until_idle(timeout=2.0))
-            elapsed = time.monotonic() - t0
-
-        self.assertTrue(playback_cancelled.is_set())
-        self.assertLess(elapsed, 1.0)
-        self.assertEqual(events, [True, False])
-        self.assertFalse(sp.is_speaking)
-
-        # 2. Interrupt during Edge synthesis under auto mode MUST NOT trigger SAPI fallback or speaking=True
-        events2: list[bool] = []
-        synth_entered = threading.Event()
-        sapi_mock = MagicMock()
-        sp2 = VoiceSpeaker(
-            enabled=True,
-            engine="auto",
-            on_speaking_changed=events2.append,
-        )
-        self.addCleanup(sp2.stop)
-
-        def slow_synth(_text: str, cancel_event: threading.Event) -> bytes:
-            synth_entered.set()
-            cancel_event.wait(timeout=3.0)
-            return b""
-
-        with patch.object(sp2, "_synthesize_edge_audio", side_effect=slow_synth), patch.object(
-            sp2, "_init_sapi_engine", return_value=sapi_mock
-        ):
-            sp2.speak("网络合成中被打断")
-            self.assertTrue(synth_entered.wait(timeout=2.0))
-            sp2.interrupt()
-            self.assertTrue(sp2.wait_until_idle(timeout=2.0))
-
-        self.assertEqual(events2, [])
-        sapi_mock.assert_not_called()
-
-        # 3. Playback exception still guarantees on_speaking_changed(False)
-        events3: list[bool] = []
-        sp3 = VoiceSpeaker(enabled=True, engine="edge", on_speaking_changed=events3.append)
-        self.addCleanup(sp3.stop)
-        with patch.object(sp3, "_synthesize_edge_audio", return_value=b"MP3"), patch.object(
-            sp3, "_play_mp3_bytes", side_effect=RuntimeError("audio device lost")
-        ):
-            sp3.speak("异常恢复测试")
-            self.assertTrue(sp3.wait_until_idle(timeout=2.0))
-        self.assertEqual(events3, [True, False])
-        self.assertFalse(sp3.is_speaking)
-
 
 # =============================================================================
 # 3. Local `knowledge/` Folder & `KnowledgeRouter` Tests
@@ -1141,12 +961,12 @@ class TestVoiceEngineAndHotkeys(unittest.TestCase):
         self.assertFalse(sm.recording)
         self.assertEqual(sm.stop_manual_recording("尾巴"), "")
 
-    def test_voice_listener_tts_mute_user_pause_and_manual_override(self) -> None:
+    def test_voice_listener_pause_mic_detection_resampling_and_hot_switch(self) -> None:
         cancelled: list[bool] = []
         stopped: list[str] = []
 
         listener = VoiceListener(
-            voice_cfg={"enabled": True, "tts_cooldown_seconds": 0.08},
+            voice_cfg={"enabled": True},
             model_dir=Path("/tmp/unused_vosk"),
             on_start_record=lambda: None,
             on_stop_record=stopped.append,
@@ -1182,38 +1002,99 @@ class TestVoiceEngineAndHotkeys(unittest.TestCase):
         self.assertEqual(cancelled, [True])
         self.assertEqual(stopped, [])
 
-        # TTS muting/unmuting MUST NOT unpause a user-paused microphone
-        listener.set_tts_muted(True)
-        self.assertTrue(listener.tts_muted)
-        self.assertTrue(listener.paused)
-        listener.set_tts_muted(False)
-        self.assertFalse(listener.tts_muted)
-        self.assertTrue(listener.paused)
-        self.assertTrue(listener._is_effectively_muted())
-
-        # When user resumes, TTS mute drains queue, flags recognizer reset, and enforces tail cooldown
         listener.set_paused(False)
-        time.sleep(0.10)
-        self.assertFalse(listener._is_effectively_muted())
+        self.assertFalse(listener.paused)
 
-        listener._audio_q.put(b"\x00\x01" * 100)
-        listener.set_tts_muted(True)
-        self.assertTrue(listener._audio_q.empty())
-        self.assertTrue(listener._need_recognizer_reset)
-        self.assertTrue(listener._is_effectively_muted())
+        # 1. Windows multi-hostapi microphone filtering & MME 31-char deduplication
+        fake_hostapis = [
+            {"name": "MME"},
+            {"name": "Windows DirectSound"},
+            {"name": "Windows WASAPI"},
+            {"name": "Windows WDM-KS"},
+        ]
+        fake_devices = [
+            {"name": "Microsoft Sound Mapper - Input", "max_input_channels": 2, "hostapi": 0, "default_samplerate": 44100},
+            {"name": "Speakers (Realtek Audio)", "max_input_channels": 0, "hostapi": 0, "default_samplerate": 48000},
+            # Truncated MME name (31 chars) marked as default
+            {"name": "Microphone (HyperX QuadCast S U", "max_input_channels": 2, "hostapi": 0, "default_samplerate": 48000},
+            {"name": "Microphone (HyperX QuadCast S USB)", "max_input_channels": 2, "hostapi": 1, "default_samplerate": 48000},
+            {"name": "Microphone (HyperX QuadCast S USB)", "max_input_channels": 2, "hostapi": 2, "default_samplerate": 48000},
+            {"name": "Microphone (HyperX QuadCast S USB)", "max_input_channels": 2, "hostapi": 3, "default_samplerate": 48000},
+            {"name": "Headset (Logitech G Pro X)", "max_input_channels": 1, "hostapi": 0, "default_samplerate": 44100},
+        ]
+        mics = select_input_devices(fake_devices, fake_hostapis, default_input_idx=2)
+        self.assertEqual(len(mics), 2)
+        # Default mic sorted first, keeps MME index (2) AND full untruncated name!
+        self.assertEqual(mics[0].index, 2)
+        self.assertEqual(mics[0].name, "Microphone (HyperX QuadCast S USB)")
+        self.assertTrue(mics[0].is_default)
+        self.assertIn("(默认)", mics[0].label)
+        self.assertEqual(mics[1].name, "Headset (Logitech G Pro X)")
+        self.assertFalse(mics[1].is_default)
 
-        listener.set_tts_muted(False)
-        self.assertTrue(listener._is_effectively_muted())
-        time.sleep(0.11)
-        self.assertFalse(listener._is_effectively_muted())
+        # 2. Reboot-safe name resolution (exact, shifted prefix, and unplugged fallback)
+        self.assertEqual(resolve_input_device(mics, None), mics[0])
+        self.assertEqual(resolve_input_device(mics, "auto"), mics[0])
+        self.assertEqual(resolve_input_device(mics, "Headset (Logitech G Pro X)"), mics[1])
+        self.assertEqual(resolve_input_device(mics, "Logitech G Pro X"), mics[1])
+        self.assertEqual(resolve_input_device(mics, "Unplugged Blue Yeti"), mics[0])
+        self.assertIsNone(resolve_input_device([], None))
 
-        # Pressing manual hotkey while TTS is muted immediately clears TTS mute/cooldown to start recording
-        listener.set_tts_muted(True)
+        # 3. Transparent 48kHz stereo -> 16kHz mono int16 resampling
+        import struct
+
+        # 480 stereo frames (960 int16 samples) -> 160 mono frames (320 bytes)
+        stereo_48k = struct.pack("<" + "h" * 960, *([12000, 12000] * 480))
+        mono_16k = resample_pcm16_mono(stereo_48k, src_rate=48000, dst_rate=16000, channels=2)
+        self.assertEqual(len(mono_16k), 160 * 2)
+        unpacked = struct.unpack("<" + "h" * 160, mono_16k)
+        self.assertTrue(all(abs(v - 12000) <= 5 for v in unpacked))
+        # Passthrough identity for 16kHz mono
+        raw_16k = b"\x10\x00\x20\x00"
+        self.assertEqual(resample_pcm16_mono(raw_16k, 16000, 16000, 1), raw_16k)
+
+        # 4. list_input_devices(force_reinit=True) refreshes PortAudio cleanly
+        events: list[str] = []
+        fake_sd = types.SimpleNamespace(
+            _terminate=lambda: events.append("terminate"),
+            _initialize=lambda: events.append("initialize"),
+            query_devices=lambda: (events.append("query") or fake_devices),
+            query_hostapis=lambda: fake_hostapis,
+            default=types.SimpleNamespace(device=(2, 1)),
+        )
+        with patch.dict(sys.modules, {"sounddevice": fake_sd}):
+            listed, err = list_input_devices(force_reinit=True)
+        self.assertIsNone(err)
+        self.assertEqual(events, ["terminate", "initialize", "query"])
+        self.assertEqual(len(listed), 2)
+
+        # 5. Saved microphone preference persists across app_state.json updates
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            save_last_active_game(tmp_dir, "vic3")
+            self.assertIsNone(load_saved_input_device(tmp_dir, None))
+            save_input_device(tmp_dir, "Headset (Logitech G Pro X)")
+            self.assertEqual(load_saved_input_device(tmp_dir, None), "Headset (Logitech G Pro X)")
+            save_input_device(tmp_dir, None)
+            self.assertIsNone(load_saved_input_device(tmp_dir, "fallback"))
+            self.assertEqual(load_last_active_game(tmp_dir, ["vic3", "stellaris", "civ6"], "civ6"), "vic3")
+
+        # 6. Hot-switch & redetect cancel active recording, activate live level test, and wake reload loop
+        cancelled.clear()
         listener.toggle_manual_recording()
         self.assertTrue(listener.is_recording)
-        self.assertFalse(listener.tts_muted)
-        self.assertFalse(listener._is_effectively_muted())
-        listener.set_paused(True)
+        listener.set_input_device("Headset (Logitech G Pro X)", test_seconds=4.0)
+        self.assertFalse(listener.is_recording)
+        self.assertEqual(cancelled, [True])
+        self.assertTrue(listener._reload_event.is_set())
+        self.assertGreater(listener._mic_test_until, time.monotonic())
+
+        listener._reload_event.clear()
+        with patch.object(listener, "start") as mock_start:
+            listener.redetect_microphones(test_seconds=5.0)
+            mock_start.assert_called_once()
+        self.assertTrue(listener._force_reinit_requested)
+        self.assertTrue(listener._reload_event.is_set())
 
     def test_whisper_async_transcription_tail_flush_and_vosk_fallback(self) -> None:
         # 1. Punctuated stop-keyword stripping
@@ -1591,11 +1472,10 @@ class TestConfigAndModuleIntegrity(unittest.TestCase):
         self.assertEqual(cfg["screenshot"]["max_width"], 1440)
         self.assertEqual(cfg["screenshot"]["format"], "jpeg")
         self.assertEqual(cfg["screenshot"]["quality"], 80)
-        self.assertIs(cfg["tts"]["enabled"], False)
-        self.assertIs(cfg["ui"]["tts_enabled"], False)
+        self.assertNotIn("tts", cfg)
+        self.assertNotIn("tts_enabled", cfg["ui"])
         self.assertEqual(cfg["ui"]["font_family"], "auto")
         self.assertEqual(cfg["ui"]["font_size"], 15)
-        self.assertEqual(cfg["tts"]["engine"], "auto")
 
         # Verify CJK-safe sans-serif font auto-selection & custom override
         self.assertEqual(
@@ -1615,15 +1495,15 @@ class TestConfigAndModuleIntegrity(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             custom = Path(tmp) / "custom.json"
             custom.write_bytes(
-                '\ufeff{"tts": {"voice": "zh-CN-YunjianNeural"}, "voice": {"wake_by_voice": true}}'.encode("utf-8")
+                '\ufeff{"overlay": {"alpha": 0.75}, "voice": {"wake_by_voice": true}}'.encode("utf-8")
             )
             merged = load_config(custom)
-            self.assertEqual(merged["tts"]["voice"], "zh-CN-YunjianNeural")
-            self.assertEqual(merged["tts"]["engine"], "auto")
+            self.assertEqual(merged["overlay"]["alpha"], 0.75)
+            self.assertEqual(merged["overlay"]["width_dp"], 460)
             self.assertIs(merged["voice"]["wake_by_voice"], True)
             # DEFAULT_CONFIG must never be mutated
             self.assertIs(DEFAULT_CONFIG["voice"]["wake_by_voice"], False)
-            self.assertEqual(DEFAULT_CONFIG["tts"]["voice"], "zh-CN-XiaoxiaoNeural")
+            self.assertEqual(DEFAULT_CONFIG["overlay"]["alpha"], 0.9)
 
     def test_model_presets_persistence_and_hot_switch(self) -> None:
         self.assertGreaterEqual(len(MODEL_PRESETS), 4)
@@ -1772,7 +1652,7 @@ class TestConfigAndModuleIntegrity(unittest.TestCase):
             import src.ui as ui_mod
 
             self.assertTrue(hasattr(ui_mod, "Vic3AssistantApp"))
-            self.assertEqual(len(ui_mod.VOICE_PRESETS), 5)
+            self.assertFalse(hasattr(ui_mod, "VOICE_PRESETS"))
             self.assertTrue(callable(main_mod.main))
 
             inner_entry = object()
@@ -1807,7 +1687,6 @@ class TestConfigAndModuleIntegrity(unittest.TestCase):
                 _busy=False,
                 _pending_screenshot=Path("/tmp/paste_demo.jpg"),
                 entry=MagicMock(get=MagicMock(return_value="   ")),
-                tts=MagicMock(),
                 _send_to_helium=sent_prompts.append,
             )
             ui_mod.Vic3AssistantApp._submit_text_entry(fake_submit_app)
@@ -1819,6 +1698,21 @@ class TestConfigAndModuleIntegrity(unittest.TestCase):
             fake_submit_app._pending_screenshot = None
             ui_mod.Vic3AssistantApp._submit_text_entry(fake_submit_app)
             self.assertEqual(sent_prompts, [])
+
+            # Verify _build_mic_options handles empty & populated device lists cleanly
+            fake_mic_app = types.SimpleNamespace(_mic_pref=None, _mic_label_to_pref={})
+            vals_empty, sel_empty = ui_mod.Vic3AssistantApp._build_mic_options(fake_mic_app, [])
+            self.assertEqual(vals_empty, ["未检测到麦克风"])
+            self.assertEqual(sel_empty, "未检测到麦克风")
+
+            sample_mics = [
+                AudioInputDevice(1, "HyperX QuadCast", "MME", 48000, 2, True, "HyperX QuadCast (默认)"),
+                AudioInputDevice(3, "Logitech G Pro X", "MME", 44100, 1, False, "Logitech G Pro X"),
+            ]
+            fake_mic_app._mic_pref = "Logitech G Pro X"
+            vals_pop, sel_pop = ui_mod.Vic3AssistantApp._build_mic_options(fake_mic_app, sample_mics)
+            self.assertEqual(vals_pop, ["自动(系统默认)", "HyperX QuadCast (默认)", "Logitech G Pro X"])
+            self.assertEqual(sel_pop, "Logitech G Pro X")
 
             sys.modules.pop("src.ui", None)
             sys.modules.pop("main", None)

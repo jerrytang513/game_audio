@@ -13,7 +13,7 @@ import customtkinter as ctk
 from PIL import Image
 
 from .agy_client import AgyClientError, AgyStreamClient, MockAgyClient
-from .audio_feedback import VoiceSpeaker, play_cue
+from .audio_feedback import play_cue
 from .config import resolve_path, resolve_ui_font_family
 from .game_profiles import (
     MODEL_PRESETS,
@@ -21,11 +21,13 @@ from .game_profiles import (
     build_game_profiles,
     format_model_short_name,
     load_last_active_game,
+    load_saved_input_device,
     load_saved_model_selection,
     load_saved_monitor_index,
     load_saved_overlay_anchor,
     load_saved_overlay_enabled,
     match_model_preset_label,
+    save_input_device,
     save_last_active_game,
     save_model_selection,
     save_monitor_index,
@@ -37,15 +39,10 @@ from .hotkeys import GlobalHotkeyManager, format_hotkey_label
 from .knowledge_router import KnowledgeRouter
 from .overlay_tray import InGameOverlayTray
 from .screen_capture import ScreenCapturer
-from .voice_engine import VoiceListener
+from .voice_engine import AudioInputDevice, VoiceListener, list_input_devices
 
-VOICE_PRESETS: list[tuple[str, str, str]] = [
-    ("晓晓 (微软女声)", "auto", "zh-CN-XiaoxiaoNeural"),
-    ("云希 (清朗男声)", "auto", "zh-CN-YunxiNeural"),
-    ("云健 (参谋男声)", "auto", "zh-CN-YunjianNeural"),
-    ("晓伊 (活泼女声)", "auto", "zh-CN-XiaoyiNeural"),
-    ("系统离线 (SAPI)", "sapi", "zh-CN-XiaoxiaoNeural"),
-]
+_MIC_AUTO_LABEL = "自动(系统默认)"
+_MIC_NONE_LABEL = "未检测到麦克风"
 
 
 class Vic3AssistantApp(ctk.CTk):
@@ -62,7 +59,6 @@ class Vic3AssistantApp(ctk.CTk):
         self.mock_mode = mock_mode
         ui_cfg = cfg["ui"]
         voice_cfg = cfg["voice"]
-        tts_cfg = cfg.get("tts", {})
         shot_cfg = cfg["screenshot"]
         hist_cfg = cfg.get("history", {})
         hk_cfg = cfg["hotkeys"]
@@ -172,14 +168,6 @@ class Vic3AssistantApp(ctk.CTk):
         self.history = HistoryStore(self.current_profile.history_dir)
         self.router = KnowledgeRouter(self.current_profile.knowledge_dir)
 
-        tts_enabled = bool(tts_cfg.get("enabled", ui_cfg.get("tts_enabled", False)))
-        self.tts = VoiceSpeaker(
-            enabled=tts_enabled,
-            tts_cfg=tts_cfg,
-            on_speaking_changed=self._on_tts_speaking_changed,
-            on_status=self._on_status_message,
-        )
-
         profile_agy_cfg = dict(agy_cfg)
         profile_agy_cfg["system_prompt"] = self.current_profile.system_prompt
         profile_agy_cfg["knowledge_dir"] = str(self.current_profile.knowledge_dir)
@@ -205,7 +193,16 @@ class Vic3AssistantApp(ctk.CTk):
                 on_auto_cached=self._on_web_auto_cached,
             )
 
+        self._mic_pref: int | str | None = load_saved_input_device(
+            self._history_root,
+            voice_cfg.get("input_device"),
+        )
+        self._mic_label_to_pref: dict[str, int | str | None] = {_MIC_AUTO_LABEL: None}
+        self._active_mic: AudioInputDevice | None = None
+        self._mic_checked: bool = False
+
         voice_init_cfg = dict(voice_cfg)
+        voice_init_cfg["input_device"] = self._mic_pref
         if self.current_profile.whisper_initial_prompt:
             voice_init_cfg["whisper_initial_prompt"] = self.current_profile.whisper_initial_prompt
 
@@ -222,6 +219,7 @@ class Vic3AssistantApp(ctk.CTk):
             on_status=self._on_status_message,
             on_cancel_record=self._on_voice_cancel,
             on_transcribing=self._on_voice_transcribing,
+            on_mic_state=self._on_mic_state,
         )
 
         self.hotkeys = GlobalHotkeyManager(
@@ -455,16 +453,56 @@ class Vic3AssistantApp(ctk.CTk):
         self.mic_bar.set(0.0)
         self.mic_bar.grid(row=1, column=0, padx=12, pady=(2, 4), sticky="ew")
 
+        mic_row = ctk.CTkFrame(top, fg_color="transparent")
+        mic_row.grid(row=2, column=0, padx=12, pady=(2, 4), sticky="ew")
+        mic_row.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            mic_row,
+            text="🎤",
+            font=self._font(12, weight="bold"),
+        ).grid(row=0, column=0, padx=(0, 4))
+
+        initial_mics, _mic_err = list_input_devices(force_reinit=False)
+        mic_values, initial_mic_label = self._build_mic_options(initial_mics)
+        self.mic_var = ctk.StringVar(value=initial_mic_label)
+        self.mic_menu = ctk.CTkOptionMenu(
+            mic_row,
+            values=mic_values,
+            variable=self.mic_var,
+            command=self._on_mic_selected,
+            height=26,
+            dynamic_resizing=False,
+            font=self._font(12),
+            dropdown_font=self._font(12),
+            fg_color="#1e293b",
+            button_color="#334155",
+            button_hover_color="#475569",
+        )
+        self.mic_menu.grid(row=0, column=1, padx=(0, 6), sticky="ew")
+
+        self.mic_detect_btn = ctk.CTkButton(
+            mic_row,
+            text="🔄 检测",
+            width=72,
+            height=26,
+            font=self._font(12),
+            fg_color="#0f766e",
+            hover_color="#115e59",
+            command=self.redetect_microphones,
+        )
+        self.mic_detect_btn.grid(row=0, column=2)
+
         self.live_hint = ctk.CTkLabel(
             top,
-            text=f"【{self.current_profile.short_label}】已加载 {len(self.router.cards)} 张本地攻略卡，正在启动离线语音...",
+            text=f"【{self.current_profile.short_label}】已加载 {len(self.router.cards)} 张本地攻略卡，正在检测麦克风并启动离线语音...",
             font=self._font(12),
             text_color="#94a3b8",
             anchor="w",
             wraplength=430,
             justify="left",
         )
-        self.live_hint.grid(row=2, column=0, padx=12, pady=(0, 8), sticky="ew")
+        self.live_hint.grid(row=3, column=0, padx=12, pady=(0, 8), sticky="ew")
 
         # 3. Pending screenshot preview strip (hidden until a screenshot is taken)
         self.shot_frame = ctk.CTkFrame(self, corner_radius=10, fg_color="#1e293b")
@@ -526,7 +564,7 @@ class Vic3AssistantApp(ctk.CTk):
             pass
         self.chat_box.configure(state="disabled")
 
-        # 5. Action buttons + voice selector + text input
+        # 5. Action buttons + overlay/topmost toggles + text input
         controls = ctk.CTkFrame(self, corner_radius=12)
         controls.grid(row=5, column=0, padx=12, pady=(4, 12), sticky="ew")
         controls.grid_columnconfigure((0, 1, 2), weight=1)
@@ -561,13 +599,15 @@ class Vic3AssistantApp(ctk.CTk):
 
         opts_row = ctk.CTkFrame(controls, fg_color="transparent")
         opts_row.grid(row=1, column=0, columnspan=3, padx=8, pady=4, sticky="ew")
-        opts_row.grid_columnconfigure((0, 1, 2), weight=1)
-        opts_row.grid_columnconfigure(3, weight=1)
+        opts_row.grid_columnconfigure((0, 1), weight=1)
 
         self.overlay_btn = ctk.CTkButton(
             opts_row,
-            text="🪟 浮窗: 开" if self._overlay_enabled else "🪟 浮窗: 关",
-            width=86,
+            text=(
+                f"🪟 游戏内浮窗: 开 ({self._overlay_hk_label})"
+                if self._overlay_enabled
+                else "🪟 游戏内浮窗: 关"
+            ),
             font=self._font(12),
             fg_color="#0f766e" if self._overlay_enabled else "#334155",
             hover_color="#115e59" if self._overlay_enabled else "#475569",
@@ -577,42 +617,13 @@ class Vic3AssistantApp(ctk.CTk):
 
         self.topmost_btn = ctk.CTkButton(
             opts_row,
-            text="📌 置顶: 开" if self._always_on_top else "📌 置顶: 关",
-            width=84,
+            text="📌 副屏置顶: 开" if self._always_on_top else "📌 副屏置顶: 关",
             font=self._font(12),
             fg_color="#334155",
             hover_color="#475569",
             command=self.toggle_topmost,
         )
-        self.topmost_btn.grid(row=0, column=1, padx=(0, 4), sticky="ew")
-
-        self.tts_btn = ctk.CTkButton(
-            opts_row,
-            text="🔊 播报: 开" if self.tts.enabled else "🔇 播报: 关",
-            width=84,
-            font=self._font(12),
-            fg_color="#1d4ed8" if self.tts.enabled else "#334155",
-            hover_color="#1e40af" if self.tts.enabled else "#475569",
-            command=self.toggle_tts,
-        )
-        self.tts_btn.grid(row=0, column=2, padx=(0, 4), sticky="ew")
-
-        initial_label = self._match_voice_preset_label()
-        self.voice_preset_var = ctk.StringVar(value=initial_label)
-        self.voice_menu = ctk.CTkOptionMenu(
-            opts_row,
-            values=[p[0] for p in VOICE_PRESETS],
-            variable=self.voice_preset_var,
-            command=self._on_voice_preset_changed,
-            width=106,
-            dynamic_resizing=False,
-            font=self._font(12),
-            dropdown_font=self._font(12),
-            fg_color="#334155",
-            button_color="#475569",
-            button_hover_color="#64748b",
-        )
-        self.voice_menu.grid(row=0, column=3, sticky="ew")
+        self.topmost_btn.grid(row=0, column=1, padx=(4, 0), sticky="ew")
 
         input_row = ctk.CTkFrame(controls, fg_color="transparent")
         input_row.grid(row=2, column=0, columnspan=3, padx=8, pady=(4, 8), sticky="ew")
@@ -668,16 +679,6 @@ class Vic3AssistantApp(ctk.CTk):
         )
         self.reset_btn.grid(row=0, column=3)
 
-    def _match_voice_preset_label(self) -> str:
-        cur_engine = str(self.cfg.get("tts", {}).get("engine", "auto")).lower()
-        cur_voice = str(self.cfg.get("tts", {}).get("voice", "zh-CN-XiaoxiaoNeural"))
-        if cur_engine == "sapi":
-            return VOICE_PRESETS[-1][0]
-        for label, _eng, voice_id in VOICE_PRESETS:
-            if voice_id == cur_voice:
-                return label
-        return VOICE_PRESETS[0][0]
-
     # ---- Multi-Game Mode & Model Switching ----
 
     def _on_model_preset_changed(self, selected_label: str) -> None:
@@ -698,7 +699,6 @@ class Vic3AssistantApp(ctk.CTk):
             self.live_hint.configure(text="当前正在等待回复，请稍候再切换模型。")
             return
 
-        self.tts.interrupt()
         self._active_model = model_id
         self._active_effort = effort
         self._active_deep_effort = deep_effort
@@ -734,7 +734,6 @@ class Vic3AssistantApp(ctk.CTk):
         """Switch active game mode, AI system prompt, local knowledge base, and campaign archive."""
         if game_id not in self.profiles:
             return
-        self.tts.interrupt()
         self.clear_screenshot()
 
         self.current_profile = self.profiles[game_id]
@@ -865,7 +864,6 @@ class Vic3AssistantApp(ctk.CTk):
         if self._busy:
             self.session_var.set(self.history.get_active_session())
             return
-        self.tts.interrupt()
         self.history.switch_session(session_name)
         self.clear_screenshot()
         self._restore_active_session_ui()
@@ -880,7 +878,6 @@ class Vic3AssistantApp(ctk.CTk):
         name = dialog.get_input()
         if not name or not name.strip():
             return
-        self.tts.interrupt()
         created = self.history.create_session(name.strip(), switch=True)
         self.session_menu.configure(values=self.history.list_sessions())
         self.session_var.set(created)
@@ -927,8 +924,8 @@ class Vic3AssistantApp(ctk.CTk):
     def _restore_idle_badge(self) -> None:
         if self.voice.paused:
             self._set_status_badge("⚪ 语音功能已暂停", "#94a3b8")
-        elif self.tts.is_speaking:
-            self._set_status_badge("🔊 语音播报中（已防回声静音）...", "#38bdf8")
+        elif self._mic_checked and self._active_mic is None:
+            self._set_status_badge("⚠️ 未检测到可用麦克风 · 请插好设备后点「🔄 检测」", "#fbbf24")
         elif self.voice.wake_by_voice:
             self._set_status_badge("🟢 待机监听中 · 说「开始」或「截图」", "#4ade80")
         else:
@@ -938,6 +935,14 @@ class Vic3AssistantApp(ctk.CTk):
 
     def _on_mic_level(self, level: float) -> None:
         self._enqueue_ui(lambda lv=level: (self.mic_bar.set(lv), self.overlay.update_mic_level(lv)))
+
+    def _on_mic_state(
+        self,
+        active_dev: AudioInputDevice | None,
+        devices: list[AudioInputDevice],
+        status_msg: str,
+    ) -> None:
+        self._enqueue_ui(lambda a=active_dev, ds=list(devices), m=status_msg: self._ui_update_mic_state(a, ds, m))
 
     def _on_status_message(self, msg: str) -> None:
         self._enqueue_ui(lambda m=msg: self.live_hint.configure(text=m))
@@ -950,7 +955,6 @@ class Vic3AssistantApp(ctk.CTk):
         self._enqueue_ui(lambda p=partial: self.live_hint.configure(text=f"正在听：{p}"))
 
     def _on_voice_start(self) -> None:
-        self.tts.interrupt()
         self._stop_cue_played = False
         play_cue("start", self._beep_enabled, volume=self._cue_volume)
         self._enqueue_ui(self._ui_recording_started)
@@ -973,18 +977,61 @@ class Vic3AssistantApp(ctk.CTk):
     def _on_voice_screenshot(self) -> None:
         self._enqueue_ui(self.take_screenshot)
 
-    def _on_tts_speaking_changed(self, speaking: bool) -> None:
-        self.voice.set_tts_muted(speaking)
-        self._enqueue_ui(lambda s=speaking: self._ui_tts_speaking_changed(s))
-
     # ---- Main-thread UI state transitions ----
 
-    def _ui_tts_speaking_changed(self, speaking: bool) -> None:
+    def _build_mic_options(self, devices: list[AudioInputDevice]) -> tuple[list[str], str]:
+        if not devices:
+            self._mic_label_to_pref = {_MIC_NONE_LABEL: None}
+            return [_MIC_NONE_LABEL], _MIC_NONE_LABEL
+
+        self._mic_label_to_pref = {_MIC_AUTO_LABEL: None}
+        values = [_MIC_AUTO_LABEL]
+        selected_label = _MIC_AUTO_LABEL
+
+        pref = self._mic_pref
+        pref_norm = pref.strip().lower() if isinstance(pref, str) else ""
+
+        for dev in devices:
+            self._mic_label_to_pref[dev.label] = dev.name
+            values.append(dev.label)
+            if isinstance(pref, int) and not isinstance(pref, bool) and dev.index == pref:
+                selected_label = dev.label
+            elif pref_norm and pref_norm != "auto":
+                d_norm = dev.name.strip().lower()
+                if d_norm == pref_norm or (len(pref_norm) >= 6 and (pref_norm in d_norm or d_norm in pref_norm)):
+                    selected_label = dev.label
+
+        return values, selected_label
+
+    def _ui_update_mic_state(
+        self,
+        active_dev: AudioInputDevice | None,
+        devices: list[AudioInputDevice],
+        status_msg: str,
+    ) -> None:
+        self._mic_checked = True
+        self._active_mic = active_dev
+        values, selected_label = self._build_mic_options(devices)
+        self.mic_menu.configure(values=values)
+        self.mic_var.set(selected_label)
         if not self._busy and not self.voice.is_recording:
-            if speaking:
-                self._set_status_badge("🔊 语音播报中（已防回声静音）...", "#38bdf8")
-            else:
-                self._restore_idle_badge()
+            self._restore_idle_badge()
+        if status_msg:
+            self.live_hint.configure(text=status_msg)
+
+    def _on_mic_selected(self, selected_label: str) -> None:
+        if selected_label == _MIC_NONE_LABEL:
+            self.redetect_microphones()
+            return
+        pref = self._mic_label_to_pref.get(selected_label)
+        self._mic_pref = pref
+        save_input_device(self._history_root, pref)
+        self.live_hint.configure(text=f"正在切换麦克风至：{selected_label}（说句话可看上方音量条）...")
+        self.voice.set_input_device(pref, test_seconds=4.5)
+
+    def redetect_microphones(self) -> None:
+        self.live_hint.configure(text="正在刷新音频设备并检测麦克风（说句话可看上方音量条）...")
+        self.voice.redetect_microphones(test_seconds=5.0)
 
     def _ui_recording_started(self) -> None:
         self._set_status_badge(f"🔴 录音中... 再按 {self._rec_hk_label} 或说「结束」发送", "#f87171")
@@ -1048,7 +1095,6 @@ class Vic3AssistantApp(ctk.CTk):
     def toggle_record(self) -> None:
         if self._busy:
             return
-        self.tts.interrupt()
         self.voice.toggle_manual_recording()
 
     def _build_monitor_options(self) -> tuple[list[str], str]:
@@ -1174,7 +1220,11 @@ class Vic3AssistantApp(ctk.CTk):
         save_overlay_enabled(self._history_root, self._overlay_enabled)
         self.overlay.set_enabled(self._overlay_enabled)
         self.overlay_btn.configure(
-            text="🪟 浮窗: 开" if self._overlay_enabled else "🪟 浮窗: 关",
+            text=(
+                f"🪟 游戏内浮窗: 开 ({self._overlay_hk_label})"
+                if self._overlay_enabled
+                else "🪟 游戏内浮窗: 关"
+            ),
             fg_color="#0f766e" if self._overlay_enabled else "#334155",
             hover_color="#115e59" if self._overlay_enabled else "#475569",
         )
@@ -1187,35 +1237,16 @@ class Vic3AssistantApp(ctk.CTk):
 
     def toggle_overlay_visibility(self) -> None:
         if not self._overlay_enabled:
-            self.live_hint.configure(text="游戏内浮窗当前已关闭，点「🪟 浮窗」开启后再按热键呼出。")
+            self.live_hint.configure(text="游戏内浮窗当前已关闭，点「🪟 游戏内浮窗」开启后再按热键呼出。")
             return
         self.overlay.toggle_visibility()
-
-    def toggle_tts(self) -> None:
-        new_state = not self.tts.enabled
-        self.tts.set_enabled(new_state)
-        self.tts_btn.configure(
-            text="🔊 播报: 开" if new_state else "🔇 播报: 关",
-            fg_color="#1d4ed8" if new_state else "#334155",
-            hover_color="#1e40af" if new_state else "#475569",
-        )
-
-    def _on_voice_preset_changed(self, selected_label: str) -> None:
-        for label, engine, voice_id in VOICE_PRESETS:
-            if label == selected_label:
-                self.tts.interrupt()
-                self.tts.set_engine(engine)
-                self.tts.set_voice(voice_id)
-                self.live_hint.configure(text=f"已切换语音播报：{label}")
-                break
 
     def toggle_topmost(self) -> None:
         self._always_on_top = not self._always_on_top
         self.attributes("-topmost", self._always_on_top)
-        self.topmost_btn.configure(text="📌 置顶: 开" if self._always_on_top else "📌 置顶: 关")
+        self.topmost_btn.configure(text="📌 副屏置顶: 开" if self._always_on_top else "📌 副屏置顶: 关")
 
     def reset_conversation(self) -> None:
-        self.tts.interrupt()
         threading.Thread(target=self.agy.reset, daemon=True).start()
         self.clear_screenshot()
         self.overlay.hide()
@@ -1229,7 +1260,6 @@ class Vic3AssistantApp(ctk.CTk):
             if self._pending_screenshot is None:
                 return
             text = "请帮我看看这张截图，用大白话告诉我现在要注意什么、下一步怎么操作。"
-        self.tts.interrupt()
         self.entry.delete(0, "end")
         self._send_to_helium(text)
 
@@ -1261,7 +1291,6 @@ class Vic3AssistantApp(ctk.CTk):
             self._refresh_setup_label(saved_setup)
 
         self._busy = True
-        self.tts.interrupt()
         shot_to_send = self._pending_screenshot
         self._pending_screenshot = None
         self.shot_frame.grid_remove()
@@ -1335,8 +1364,6 @@ class Vic3AssistantApp(ctk.CTk):
 
         self._restore_idle_badge()
         self.live_hint.configure(text="回复完成，可点「⭐ 存攻略」缓存到本地，或随时继续提问。")
-        if reply:
-            self.tts.speak(reply)
 
     def _on_helium_error(self, err_msg: str) -> None:
         self._insert_chat(f"⚠ {err_msg}\n\n", tag="err_msg")
@@ -1350,6 +1377,5 @@ class Vic3AssistantApp(ctk.CTk):
         self.overlay.destroy_tray()
         self.voice.stop()
         self.hotkeys.stop()
-        self.tts.stop()
         self.agy.close()
         self.destroy()

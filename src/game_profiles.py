@@ -268,3 +268,36 @@ def save_overlay_anchor(
         updated[game_id] = [round(float(rx), 4), round(float(ry), 4)]
     _save_app_state(history_root, {"overlay_anchors": updated})
 
+
+def load_saved_input_device(
+    history_root: Path,
+    default_value: int | str | None = None,
+) -> int | str | None:
+    """Restore saved microphone preference (`None`/`'auto'` or saved device name) from `app_state.json`."""
+    data = _load_app_state(history_root)
+    if "input_device" not in data:
+        return default_value
+    raw = data.get("input_device")
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw >= 0 else None
+    text = str(raw).strip()
+    if not text or text.lower() == "auto":
+        return None
+    return text
+
+
+def save_input_device(history_root: Path, device_pref: int | str | None) -> None:
+    """Atomically persist microphone preference (`None` for auto/system default, or device name)."""
+    val: int | str | None
+    if device_pref is None or isinstance(device_pref, bool):
+        val = None
+    elif isinstance(device_pref, int):
+        val = device_pref if device_pref >= 0 else None
+    else:
+        text = str(device_pref).strip()
+        val = None if (not text or text.lower() == "auto") else text
+    _save_app_state(history_root, {"input_device": val})
+
+
